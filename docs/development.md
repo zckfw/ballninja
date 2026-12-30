@@ -87,7 +87,19 @@ Mantidos em `backend/src/lib.rs`, cobrindo as invariantes críticas do domínio 
 
 ---
 
-## 6. Deploy Manual (Cloudflare Workers Free)
+## 6. Deploy Automático e Manual (Cloudflare Workers Free)
+
+### Automático via GitHub Actions (recomendado)
+
+O workflow `.github/workflows/deploy.yml` mantém a produção sincronizada com a branch `main` sem duplicar deploys:
+
+- Dispara em `push` para `main` **somente** quando há mudança em código/build (`frontend/**`, `backend/**`, `wrangler.jsonc`, `package*.json`, `Cargo.*`) — alterações em `README.md` ou `docs/**` não consomem build nem disparam requisições à Cloudflare.
+- Cancela execuções obsoletas automaticamente (`concurrency.cancel-in-progress: true`).
+- Executa `lint:web`, `typecheck`, `test:rust` e `build:web` antes de publicar com `npx wrangler deploy`.
+- Requer apenas os secrets `CLOUDFLARE_API_TOKEN` (template **Edit Cloudflare Workers**) e `CLOUDFLARE_ACCOUNT_ID` em **Settings → Secrets and variables → Actions** no GitHub.
+- Não ative o Cloudflare Workers Builds ao mesmo tempo neste repositório para evitar deploys duplicados.
+
+### Deploy manual (fallback local)
 
 1. Confirme a conta ativa (`npx wrangler whoami`) e o plano Workers Free (migrações `new_sqlite_classes` compatíveis com Free, sem serviços pagos ou TURN pago).
 2. Execute `npm run check` e confirme zero avisos/erros.
