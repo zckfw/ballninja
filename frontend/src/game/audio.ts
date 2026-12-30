@@ -11,8 +11,10 @@ export class GameAudio {
   private lastWhooshAt = 0;
   private autoUnlockAttached = false;
 
-  constructor() {
-    this.attachAutoUnlock();
+  constructor(autoAttach = true) {
+    if (autoAttach) {
+      this.attachAutoUnlock();
+    }
   }
 
   isMuted(): boolean {
@@ -52,7 +54,7 @@ export class GameAudio {
   };
 
   unlock(): void {
-    if (typeof window === 'undefined') {
+    if (typeof window === 'undefined' || this.muted) {
       return;
     }
     const AudioCtor =
@@ -366,7 +368,7 @@ export class GameAudio {
     tap.stop(now + 0.04);
   }
 
-  // Clique tátil curto ao selecionar botões na tela pelo iPhone.
+  // Clique tátil curto ao selecionar botões na tela pelo celular.
   playUiClick(): void {
     const graph = this.getReadyGraph();
     if (!graph) {

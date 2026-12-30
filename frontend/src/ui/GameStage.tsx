@@ -3,8 +3,8 @@ import type { Quaternion } from '../core/protocol';
 import { sharedGameAudio } from '../game/audio';
 import { GameInputTracker, type SensitivityPreset } from '../game/input';
 import { GameCanvasRenderer } from '../game/render2d';
-import { GameSimulation, type HudSnapshot, STAGE_HEIGHT, STAGE_WIDTH } from '../game/simulation';
-import { GlassButton, GlassCard } from '../lib/liquid-glass';
+import { GameSimulation, getStageRect, type HudSnapshot } from '../game/simulation';
+import { detectGlassTier, GlassButton, GlassCard, recommendedDprCap } from '../lib/liquid-glass';
 
 export interface GameStageHandle {
   pushPose: (pose: Quaternion) => void;
@@ -14,7 +14,9 @@ export interface GameStageHandle {
 
 interface GameStageProps {
   initialPose: Quaternion | null;
+  latestPose?: Quaternion | null;
   turnWarningSec: number | null;
+  onFirstFrame?: () => void;
 }
 
 const SENSITIVITY_OPTIONS: readonly { id: SensitivityPreset; label: string }[] = [
@@ -24,9 +26,14 @@ const SENSITIVITY_OPTIONS: readonly { id: SensitivityPreset; label: string }[] =
 ];
 
 export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function GameStage(
-  { initialPose, turnWarningSec },
+  { initialPose, latestPose, turnWarningSec, onFirstFrame },
   ref,
 ) {
+  const stageRef = useRef<HTMLElement | null>(null);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
+  const onFirstFrameRef = useRef<(() => void) | undefined>(onFirstFrame);
+  onFirstFrameRef.current = onFirstFrame;
+  const firstFrameFiredRef = useRef<boolean>(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const remoteCursorRef = useRef<HTMLDivElement | null>(null);
   const hoveredButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -59,15 +66,21 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
   const settingsOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
-    settingsOpenRef.current = settingsOpen;
-  }, [settingsOpen]);
+    settingsOpenRef.current = settingsOpen || hud.phase === 'paused';
+    wakeLoopRef.current?.();
+  }, [settingsOpen, hud.phase]);
 
   useEffect(() => {
     if (initialPose && trackerRef.current && simRef.current) {
       const sample = trackerRef.current.pushPose(initialPose, performance.now());
       simRef.current.applyPointerSample(sample);
+      if (latestPose && latestPose !== initialPose) {
+        const latestSample = trackerRef.current.pushPose(latestPose, performance.now());
+        simRef.current.applyPointerSample(latestSample);
+      }
+      wakeLoopRef.current?.();
     }
-  }, [initialPose]);
+  }, [initialPose, latestPose]);
 
   const clearRemoteHover = useCallback(() => {
     if (hoveredButtonRef.current) {
@@ -93,6 +106,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
         }
         const sample = tracker.pushPose(pose, performance.now());
         sim.applyPointerSample(sample);
+        wakeLoopRef.current?.();
       },
       pushTrigger: (pressed: boolean) => {
         const tracker = trackerRef.current;
@@ -111,6 +125,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
         }
         const sample = tracker.setRemoteTrigger(pressed, performance.now());
         sim.applyPointerSample(sample);
+        wakeLoopRef.current?.();
       },
       handleFreeze: () => {
         trackerRef.current?.breakStroke();
@@ -119,6 +134,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
           return;
         }
         sim.clearTrail();
+        wakeLoopRef.current?.();
         if (sim.phase === 'playing' || sim.phase === 'countdown') {
           sim.pause();
           setSettingsOpen(true);
@@ -140,6 +156,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
     }
     trackerRef.current?.breakStroke();
     setSettingsOpen(true);
+    wakeLoopRef.current?.();
     setHud(sim.getHudSnapshot());
   }, []);
 
@@ -152,12 +169,14 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
       setHud(sim.getHudSnapshot());
     }
     setSettingsOpen(false);
+    wakeLoopRef.current?.();
   }, []);
 
   const handleResumeOrStart = useCallback(() => {
     sharedGameAudio.unlock();
     const sim = simRef.current;
     setSettingsOpen(false);
+    wakeLoopRef.current?.();
     if (!sim) {
       return;
     }
@@ -173,6 +192,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
   const handleStartCountdown = useCallback(() => {
     sharedGameAudio.unlock();
     setSettingsOpen(false);
+    wakeLoopRef.current?.();
     trackerRef.current?.breakStroke();
     simRef.current?.startCountdown(false);
     if (simRef.current) {
@@ -219,10 +239,11 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
 
   // Loop de 60/120 fps no Canvas + sincronização do cursor remoto sobre botões e menus.
   useEffect(() => {
+    const stageEl = stageRef.current;
     const canvas = canvasRef.current;
     const sim = simRef.current;
     const renderer = rendererRef.current;
-    if (!canvas || !sim || !renderer) {
+    if (!stageEl || !canvas || !sim || !renderer) {
       return;
     }
     const ctx = canvas.getContext('2d');
@@ -234,13 +255,20 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    const dprCap = Math.min(2, recommendedDprCap(detectGlassTier()));
     let cssWidth = Math.max(1, window.innerWidth);
     let cssHeight = Math.max(1, window.innerHeight);
+
+    let stage = getStageRect(cssWidth, cssHeight);
+    let lastX = Number.NaN;
+    let lastY = Number.NaN;
+    let lastPhase = sim.phase;
+    let lastModal = false;
 
     const syncCanvasSize = (): void => {
       cssWidth = Math.max(1, canvas.clientWidth || window.innerWidth);
       cssHeight = Math.max(1, canvas.clientHeight || window.innerHeight);
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(dprCap, window.devicePixelRatio || 1);
       const targetW = Math.max(1, Math.round(cssWidth * dpr));
       const targetH = Math.max(1, Math.round(cssHeight * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -248,32 +276,47 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
         canvas.height = targetH;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      stage = getStageRect(cssWidth, cssHeight);
+      stageEl.style.setProperty('--stage-left', `${Math.round(stage.left)}px`);
+      stageEl.style.setProperty('--stage-top', `${Math.round(stage.top)}px`);
+      stageEl.style.setProperty('--stage-right', `${Math.round(stage.rightInset)}px`);
+      lastX = Number.NaN;
+      wakeLoopRef.current?.();
     };
 
-    syncCanvasSize();
-    const ro = new ResizeObserver(syncCanvasSize);
-    ro.observe(canvas);
-
-    let rafId = 0;
+    let rafId: number | null = null;
     let lastFrameMs = performance.now();
     let lastHudSyncMs = 0;
 
     const tick = (nowMs: number): void => {
+      rafId = null;
       const dtSec = Math.min(0.05, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
       lastFrameMs = nowMs;
 
       sim.step(dtSec, nowMs, reducedMotion);
       renderer.render(ctx, cssWidth, cssHeight, sim, nowMs);
+      if (!firstFrameFiredRef.current) {
+        firstFrameFiredRef.current = true;
+        onFirstFrameRef.current?.();
+      }
 
       const cursorEl = remoteCursorRef.current;
-      if (cursorEl) {
-        const rect = canvas.getBoundingClientRect();
-        const scale = Math.min(rect.width / STAGE_WIDTH, rect.height / STAGE_HEIGHT);
-        const offsetX = (rect.width - STAGE_WIDTH * scale) * 0.5;
-        const offsetY = (rect.height - STAGE_HEIGHT * scale) * 0.5;
-        const clientX = rect.left + offsetX + sim.visualPointerPos.x * scale;
-        const clientY = rect.top + offsetY + sim.visualPointerPos.y * scale;
-
+      const rect = canvas.getBoundingClientRect();
+      const clientX = rect.left + stage.left + sim.visualPointerPos.x * stage.scale;
+      const clientY = rect.top + stage.top + sim.visualPointerPos.y * stage.scale;
+      const modal = settingsOpenRef.current;
+      if (
+        cursorEl &&
+        (!Number.isFinite(lastX) ||
+          Math.abs(clientX - lastX) > 0.5 ||
+          Math.abs(clientY - lastY) > 0.5 ||
+          lastModal !== modal ||
+          lastPhase !== sim.phase)
+      ) {
+        lastX = clientX;
+        lastY = clientY;
+        lastModal = modal;
+        lastPhase = sim.phase;
         let nextHovered: HTMLButtonElement | null = null;
         if (typeof document.elementsFromPoint === 'function') {
           const stack = document.elementsFromPoint(clientX, clientY);
@@ -302,18 +345,41 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
         cursorEl.dataset.hover = nextHovered ? 'true' : 'false';
       }
 
-      if (nowMs - lastHudSyncMs >= 70) {
+      const settled = sim.isPausedVisualsSettled();
+      if (settled || document.hidden || nowMs - lastHudSyncMs >= 70) {
         lastHudSyncMs = nowMs;
         setHud(sim.getHudSnapshot());
       }
 
-      rafId = window.requestAnimationFrame(tick);
+      if (!settled) wakeLoop();
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    function wakeLoop(): void {
+      if (rafId === null && !document.hidden) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    }
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = null;
+      } else {
+        lastFrameMs = performance.now();
+        wakeLoop();
+      }
+    };
+
+    wakeLoopRef.current = wakeLoop;
+    syncCanvasSize();
+    const ro = new ResizeObserver(syncCanvasSize);
+    ro.observe(canvas);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      wakeLoopRef.current = null;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro.disconnect();
       clearRemoteHover();
     };
@@ -323,7 +389,7 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
   const showModalSettings = settingsOpen || hud.phase === 'paused';
 
   return (
-    <section className="game-stage" aria-label="BallNinja motion stage">
+    <section ref={stageRef} className="game-stage" aria-label="BallNinja motion stage">
       <canvas ref={canvasRef} className="game-canvas" />
 
       <header className="game-hud">
@@ -385,10 +451,8 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
       {hud.phase === 'ready' && !showModalSettings ? (
         <div className="game-tutorial-banner" aria-live="polite">
           <GlassCard variant="hybrid" radius={22} interactive={false} className="game-banner-card">
-            <h1 className="game-banner-title">Hold to slice and begin</h1>
-            <p className="game-banner-body">
-              Hold the button on your iPhone while swiping through the target.
-            </p>
+            <h1 className="game-banner-title">Ready to slice</h1>
+            <p className="game-banner-body">Hold on your phone and swipe through the target.</p>
           </GlassCard>
         </div>
       ) : null}
@@ -477,8 +541,8 @@ export const GameStage = forwardRef<GameStageHandle, GameStageProps>(function Ga
                   </GlassButton>
                 </>
               ) : (
-                <GlassButton variant="primary" className="btn" onClick={handleResumeOrStart}>
-                  Resume
+                <GlassButton variant="primary" className="btn" onClick={handleDismissSettingsOnly}>
+                  Done
                 </GlassButton>
               )}
             </div>

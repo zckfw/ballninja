@@ -57,6 +57,8 @@ pub enum ClientMessage {
     },
     Trigger {
         pressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u32>,
     },
     Disconnect,
 }
@@ -121,6 +123,8 @@ pub enum ServerMessage {
     },
     Trigger {
         pressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u32>,
     },
     Error {
         code: String,

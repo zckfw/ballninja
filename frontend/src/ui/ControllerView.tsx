@@ -5,7 +5,7 @@ import { parseInviteFragment } from '../core/protocol';
 import { GlassButton, GlassCard } from '../lib/liquid-glass';
 import type { ControllerUiState } from '../services/controllerSession';
 import { ControllerTransport } from '../services/controllerSession';
-import { CountdownRing } from './CountdownRing';
+import { dismissBootScreen } from './dismissBootScreen';
 import { QrCameraScanner } from './QrCameraScanner';
 
 let sharedController: ControllerTransport | null = null;
@@ -45,21 +45,49 @@ function releaseController(instance: ControllerTransport): void {
   }, 50);
 }
 
-// Formata "482 917" em dois blocos de 3 dígitos com espaçamento no padrão Apple.
-function splitVerificationCode(code: string): [string, string] {
-  const digits = code.replace(/\D/g, '');
-  if (digits.length === 6) {
-    return [`${digits[0]} ${digits[1]} ${digits[2]}`, `${digits[3]} ${digits[4]} ${digits[5]}`];
+function recreateController(onState: (state: ControllerUiState) => void): ControllerTransport {
+  if (sharedCtrlDisposeTimer !== null) {
+    window.clearTimeout(sharedCtrlDisposeTimer);
+    sharedCtrlDisposeTimer = null;
   }
-  return [code, ''];
+  if (sharedController) {
+    sharedController.dispose();
+    sharedController = null;
+  }
+  const created = new ControllerTransport(onState);
+  sharedController = created;
+  return created;
+}
+
+const FIRST_CODE_SLOTS = [0, 1, 2] as const;
+const SECOND_CODE_SLOTS = [3, 4, 5] as const;
+
+// Extrai os 6 dígitos preservando zeros à esquerda.
+function extractPairingDigits(code: string): string {
+  return code.replace(/\D/g, '').slice(0, 6);
+}
+
+function triggerHapticTap(): void {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(10);
+    } catch {
+      // Ignora em navegadores sem suporte à API de vibração.
+    }
+  }
 }
 
 export function ControllerView() {
-  const [uiState, setUiState] = useState<ControllerUiState>({ kind: 'connecting' });
+  // Sem convite no hash, abre diretamente em "Scan QR code" sem passar por "Connecting".
+  const [uiState, setUiState] = useState<ControllerUiState>(() =>
+    parseInviteFragment(window.location.hash) ? { kind: 'connecting' } : { kind: 'missing_invite' },
+  );
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
+  const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState<boolean>(false);
   const [triggerHeld, setTriggerHeld] = useState<boolean>(false);
   const ctrlRef = useRef<ControllerTransport | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
   const disconnectConfirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -71,10 +99,13 @@ export function ControllerView() {
         window.clearTimeout(sharedCtrlDisposeTimer);
         sharedCtrlDisposeTimer = null;
       }
-      if (sharedController === controller) {
-        sharedController = null;
+      const current = ctrlRef.current;
+      if (current) {
+        if (sharedController === current) {
+          sharedController = null;
+        }
+        current.dispose();
       }
-      controller.dispose();
     };
 
     const handleHashChange = (): void => {
@@ -85,14 +116,18 @@ export function ControllerView() {
       window.history.replaceState(null, '', '/c');
       if (parsed) {
         setScannerOpen(false);
-        controller.startWithInvite(parsed);
+        setCameraActive(false);
+        ctrlRef.current?.startWithInvite(parsed);
       }
     };
 
     const handlePageShow = (event: PageTransitionEvent): void => {
       if (event.persisted) {
         setScannerOpen(false);
-        controller.returnToStart();
+        setCameraActive(false);
+        const fresh = recreateController(setUiState);
+        ctrlRef.current = fresh;
+        fresh.returnToStart();
       }
     };
 
@@ -107,19 +142,42 @@ export function ControllerView() {
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('hashchange', handleHashChange);
-      releaseController(controller);
+      if (ctrlRef.current) {
+        releaseController(ctrlRef.current);
+      }
     };
   }, []);
 
+  // No convite via QR, mantém a silhueta escura até o estado real montar (ou libera após 180 ms).
+  useEffect(() => {
+    if (uiState.kind !== 'connecting') {
+      dismissBootScreen();
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      dismissBootScreen();
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [uiState.kind]);
+
   const handleOpenScanner = useCallback(() => {
     setScannerOpen(true);
+    setCameraActive(true);
+  }, []);
+
+  const handleStartCamera = useCallback(() => {
+    setCameraActive(true);
   }, []);
 
   const handleCloseScanner = useCallback(() => {
+    setCameraActive(false);
     setScannerOpen(false);
   }, []);
 
   const handleQrScanned = useCallback((invite: ParsedInvite) => {
+    setCameraActive(false);
     setScannerOpen(false);
     ctrlRef.current?.startWithInvite(invite);
   }, []);
@@ -140,21 +198,37 @@ export function ControllerView() {
     void ctrlRef.current?.activateMotionFromGesture();
   }, []);
 
+  const releaseTriggerSafely = useCallback(() => {
+    activePointerIdRef.current = null;
+    setTriggerHeld(false);
+    ctrlRef.current?.setTrigger(false);
+  }, []);
+
   const handleTriggerDown = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
     event.preventDefault();
+    if (!event.isPrimary || activePointerIdRef.current !== null) {
+      return;
+    }
+    activePointerIdRef.current = event.pointerId;
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Ignora em navegadores sem captura para este pointerId.
     }
+    triggerHapticTap();
     setTriggerHeld(true);
     ctrlRef.current?.setTrigger(true);
   }, []);
 
-  const handleTriggerUp = useCallback(() => {
-    setTriggerHeld(false);
-    ctrlRef.current?.setTrigger(false);
-  }, []);
+  const handleTriggerUp = useCallback(
+    (event: React.PointerEvent<HTMLButtonElement>) => {
+      if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) {
+        return;
+      }
+      releaseTriggerSafely();
+    },
+    [releaseTriggerSafely],
+  );
 
   const handleTriggerKeyDown = useCallback((event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.repeat) {
@@ -207,9 +281,33 @@ export function ControllerView() {
   useEffect(() => {
     if (uiState.kind !== 'active') {
       cancelDisconnectConfirm();
-      setTriggerHeld(false);
+      releaseTriggerSafely();
     }
-  }, [uiState.kind, cancelDisconnectConfirm]);
+  }, [uiState.kind, cancelDisconnectConfirm, releaseTriggerSafely]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden) releaseTriggerSafely();
+    };
+    window.addEventListener('blur', releaseTriggerSafely);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', releaseTriggerSafely);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [releaseTriggerSafely]);
+
+  useEffect(() => {
+    if (uiState.kind !== 'ended') {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      ctrlRef.current?.returnToStart();
+    }, 1_100);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [uiState.kind]);
 
   useEffect(() => {
     return () => {
@@ -228,228 +326,277 @@ export function ControllerView() {
   }, []);
 
   const handleReturnToStart = useCallback(() => {
+    setCameraActive(false);
+    setScannerOpen(false);
     ctrlRef.current?.returnToStart();
   }, []);
 
+  const isScannerMode = uiState.kind === 'missing_invite' || scannerOpen;
+  const isCardFlow = uiState.kind !== 'active';
+  const cardViewKey = isScannerMode
+    ? 'scanner'
+    : uiState.kind === 'verification_code'
+      ? uiState.dismissed
+        ? 'code-hidden'
+        : 'code-visible'
+      : uiState.kind;
+
   return (
-    <main className={`viewport${uiState.kind === 'active' ? ' viewport-remote' : ''}`}>
-      {scannerOpen ? (
-        <QrCameraScanner onScan={handleQrScanned} onCancel={handleCloseScanner} />
-      ) : null}
-
-      {uiState.kind === 'missing_invite' ? (
-        <section className="scan-start" aria-live="polite">
-          <GlassButton
-            variant="secondary"
-            radius={26}
-            className="scan-square-btn"
-            onClick={handleOpenScanner}
-            aria-label="Open camera to scan QR code"
-          >
-            <svg
-              width="52"
-              height="52"
-              viewBox="0 0 52 52"
-              fill="none"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path
-                d="M12 4H8a4 4 0 0 0-4 4v4M40 4h4a4 4 0 0 1 4 4v4M12 48H8a4 4 0 0 1-4-4v-4M40 48h4a4 4 0 0 0 4-4v-4"
-                stroke="#007aff"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+    <main
+      className={`viewport viewport-mobile${uiState.kind === 'active' ? ' viewport-remote' : ''}`}
+    >
+      {/* Cartão escuro persistente para leitor QR, pareamento, permissão, fila e retorno. */}
+      {isCardFlow ? (
+        <GlassCard
+          className={`apple-card apple-card-mobile mobile-pairing-card${
+            isScannerMode ? ' mobile-pairing-card-scanner' : ''
+          }`}
+          aria-live="polite"
+        >
+          <div key={cardViewKey} className="mobile-card-stage">
+            {isScannerMode ? (
+              <QrCameraScanner
+                active={cameraActive}
+                onStart={handleStartCamera}
+                onScan={handleQrScanned}
+                onCancel={handleCloseScanner}
               />
-              <rect
-                x="13"
-                y="13"
-                width="10"
-                height="10"
-                rx="2"
-                stroke="#ffffff"
-                strokeWidth="2.5"
-              />
-              <rect
-                x="29"
-                y="13"
-                width="10"
-                height="10"
-                rx="2"
-                stroke="#ffffff"
-                strokeWidth="2.5"
-              />
-              <rect
-                x="13"
-                y="29"
-                width="10"
-                height="10"
-                rx="2"
-                stroke="#ffffff"
-                strokeWidth="2.5"
-              />
-              <rect x="29" y="29" width="4" height="4" rx="1" fill="#ffffff" />
-              <rect x="36" y="29" width="4" height="4" rx="1" fill="#ffffff" />
-              <rect x="29" y="36" width="4" height="4" rx="1" fill="#ffffff" />
-              <rect x="36" y="36" width="4" height="4" rx="1" fill="#ffffff" />
-            </svg>
-          </GlassButton>
+            ) : null}
 
-          <div className="card-header">
-            <h1 className="card-title">Scan QR Code</h1>
-            <p className="card-body">Tap to scan the QR code on your computer.</p>
-          </div>
-        </section>
-      ) : null}
+            {!isScannerMode && uiState.kind === 'connecting' ? (
+              <div className="mobile-loading-state">
+                <span className="mobile-spinner" aria-hidden="true" />
+                <h1 className="mobile-loading-label">Connecting</h1>
+              </div>
+            ) : null}
 
-      {uiState.kind === 'connecting' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Connecting</h1>
-            <p className="card-body">Preparing secure pairing…</p>
-          </div>
-        </GlassCard>
-      ) : null}
+            {!isScannerMode && uiState.kind === 'verification_code' && !uiState.dismissed ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Pair your phone</h1>
+                  <p className="card-body">Enter this on your computer.</p>
+                </div>
 
-      {uiState.kind === 'verification_code' && !uiState.dismissed ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Verification Code</h1>
-            <p className="card-body">Enter this verification code on your computer to pair.</p>
-          </div>
+                {(() => {
+                  const cleanDigits = extractPairingDigits(uiState.code);
+                  return (
+                    <output
+                      className="mobile-code-tray"
+                      aria-label={`Pairing code ${cleanDigits.split('').join(' ')}`}
+                    >
+                      <span className="mobile-code-group" aria-hidden="true">
+                        {FIRST_CODE_SLOTS.map((slot) => (
+                          <span key={slot} className="mobile-code-digit">
+                            {cleanDigits[slot] ?? ''}
+                          </span>
+                        ))}
+                      </span>
+                      <span className="mobile-code-group" aria-hidden="true">
+                        {SECOND_CODE_SLOTS.map((slot) => (
+                          <span key={slot} className="mobile-code-digit">
+                            {cleanDigits[slot] ?? ''}
+                          </span>
+                        ))}
+                      </span>
+                    </output>
+                  );
+                })()}
 
-          {(() => {
-            const [first, second] = splitVerificationCode(uiState.code);
-            return (
-              <output className="apple-code" aria-label={`Verification code ${uiState.code}`}>
-                <span>{first}</span>
-                {second ? <span className="apple-code-gap">{second}</span> : null}
-              </output>
-            );
-          })()}
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDismissCode}>
+                    Hide code
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-          <p className="card-footnote">Do not share this code with anyone.</p>
+            {!isScannerMode && uiState.kind === 'verification_code' && uiState.dismissed ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Waiting for computer</h1>
+                  <p className="card-body">Finish pairing on screen.</p>
+                </div>
 
-          <div className="card-actions card-actions-single">
-            <GlassButton variant="primary" className="btn" onClick={handleDismissCode}>
-              OK
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
+                <div className="card-actions">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDeclinePairing}>
+                    Cancel
+                  </GlassButton>
+                  <GlassButton variant="primary" className="btn" onClick={handleShowCode}>
+                    Show code
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-      {uiState.kind === 'verification_code' && uiState.dismissed ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Waiting for Computer</h1>
-            <p className="card-body">
-              Enter the verification code on your computer to finish pairing.
-            </p>
-          </div>
+            {!isScannerMode && uiState.kind === 'needs_motion' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Enable motion</h1>
+                  <p className="card-body">Tilt your phone to aim.</p>
+                </div>
 
-          <div className="card-actions">
-            <GlassButton variant="secondary" className="btn" onClick={handleDeclinePairing}>
-              Cancel
-            </GlassButton>
-            <GlassButton variant="primary" className="btn" onClick={handleShowCode}>
-              Show Code
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
+                <div className="emblem-frame">
+                  <img
+                    src={motionEmblem}
+                    alt=""
+                    width="132"
+                    height="132"
+                    className="emblem-img"
+                    decoding="async"
+                  />
+                </div>
 
-      {uiState.kind === 'needs_motion' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Motion Control Requested</h1>
-            <p className="card-body">
-              Your iPhone is being used as a motion controller on your computer.
-            </p>
-          </div>
+                {uiState.notice ? (
+                  <output className="card-feedback card-feedback-error">{uiState.notice}</output>
+                ) : null}
 
-          <div className="emblem-frame">
-            <img
-              src={motionEmblem}
-              alt=""
-              width="144"
-              height="144"
-              className="emblem-img"
-              decoding="async"
-            />
-          </div>
+                <div className="card-actions">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
+                    Cancel
+                  </GlassButton>
+                  <GlassButton variant="primary" className="btn" onClick={handleActivateMotion}>
+                    Allow
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-          {uiState.notice ? (
-            <output className="card-feedback card-feedback-error">{uiState.notice}</output>
-          ) : null}
+            {!isScannerMode && uiState.kind === 'linking' ? (
+              <>
+                <div className="mobile-loading-state">
+                  <span className="mobile-spinner" aria-hidden="true" />
+                  <div className="card-header">
+                    <h1 className="card-title">Connecting</h1>
+                    <p className="card-body">Linking with your computer…</p>
+                  </div>
+                </div>
 
-          <div className="card-actions">
-            <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
-              Do Not Allow
-            </GlassButton>
-            <GlassButton variant="primary" className="btn" onClick={handleActivateMotion}>
-              Allow
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
+                    Cancel
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-      {uiState.kind === 'linking' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Connecting</h1>
-            <p className="card-body">Opening the motion link with your computer…</p>
-          </div>
+            {!isScannerMode && uiState.kind === 'queued' ? (
+              <>
+                <div className="mobile-queue-badge" aria-hidden="true">
+                  {uiState.position}
+                </div>
+                <div className="card-header">
+                  <h1 className="card-title">In queue</h1>
+                  <p className="card-body">Waiting for an open slot.</p>
+                </div>
 
-          <div className="card-actions card-actions-single">
-            <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
-              Disconnect
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="secondary" className="btn" onClick={handleLeaveQueue}>
+                    Leave
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-      {uiState.kind === 'queued' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Queue Position {uiState.position}</h1>
-            <p className="card-body">Waiting for a relay slot to open.</p>
-          </div>
+            {!isScannerMode && uiState.kind === 'relay_full' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Relay full</h1>
+                  <p className="card-body">All active slots are in use.</p>
+                </div>
 
-          <div className="card-actions card-actions-single">
-            <GlassButton variant="secondary" className="btn" onClick={handleLeaveQueue}>
-              Leave
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
+                <div className="card-actions">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
+                    Disconnect
+                  </GlassButton>
+                  <GlassButton variant="primary" className="btn" onClick={handleRejoinQueue}>
+                    Try again
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
 
-      {uiState.kind === 'relay_full' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Relay Queue Full</h1>
-            <p className="card-body">Try again in a moment or disconnect.</p>
-          </div>
+            {!isScannerMode && uiState.kind === 'turn_ended' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Turn ended</h1>
+                  <p className="card-body">
+                    {uiState.reason === 'session_limit'
+                      ? 'Time limit reached.'
+                      : 'Another player is up next.'}
+                  </p>
+                </div>
 
-          <div className="card-actions">
-            <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
-              Disconnect
-            </GlassButton>
-            <GlassButton variant="primary" className="btn" onClick={handleRejoinQueue}>
-              Try Again
-            </GlassButton>
+                <div className="card-actions">
+                  <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
+                    Disconnect
+                  </GlassButton>
+                  <GlassButton variant="primary" className="btn" onClick={handleRejoinQueue}>
+                    Rejoin queue
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
+
+            {!isScannerMode && uiState.kind === 'invite_expired' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Code expired</h1>
+                  <p className="card-body">Refresh on your computer.</p>
+                </div>
+
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="primary" className="btn" onClick={handleOpenScanner}>
+                    Open camera
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
+
+            {!isScannerMode && uiState.kind === 'ended' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">{uiState.title}</h1>
+                  <p className="card-body">Returning shortly…</p>
+                </div>
+
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="secondary" className="btn" onClick={handleReturnToStart}>
+                    Back
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
+
+            {!isScannerMode && uiState.kind === 'unavailable' ? (
+              <>
+                <div className="card-header">
+                  <h1 className="card-title">Couldn't connect</h1>
+                  <p className="card-body">Check your network and try again.</p>
+                </div>
+
+                <div className="card-actions card-actions-single">
+                  <GlassButton variant="primary" className="btn" onClick={handleOpenScanner}>
+                    Open camera
+                  </GlassButton>
+                </div>
+              </>
+            ) : null}
           </div>
         </GlassCard>
       ) : null}
 
       {uiState.kind === 'active' ? (
         <section className="remote-shell" aria-live="polite">
-          {/* Barra superior distante do polegar: confirmação informal em dois toques. */}
+          {/* Barra superior distante do polegar: confirmação em dois toques com alvo confortável. */}
           <header className="remote-topbar">
             <span className={`remote-status${confirmDisconnect ? ' remote-status-prompt' : ''}`}>
+              {!confirmDisconnect && uiState.turnWarningSec === null ? (
+                <span className="remote-live-dot" aria-hidden="true" />
+              ) : null}
               {confirmDisconnect
-                ? 'You sure?'
+                ? 'Disconnect?'
                 : uiState.turnWarningSec !== null
-                  ? `Relay ends in ${uiState.turnWarningSec}s`
+                  ? `Turn ends in ${uiState.turnWarningSec}s`
                   : 'Connected'}
             </span>
 
@@ -486,7 +633,7 @@ export function ControllerView() {
 
           {uiState.notice ? <output className="card-feedback">{uiState.notice}</output> : null}
 
-          {/* Área principal dedicada ao polegar (sem olhar para a tela, sem botões abaixo). */}
+          {/* Área principal dedicada ao polegar (sem olhar para a tela, sem botões extras). */}
           <GlassButton
             variant={triggerHeld ? 'primary' : 'secondary'}
             radius={28}
@@ -503,74 +650,16 @@ export function ControllerView() {
               <path
                 d="M12 3L19 12L12 21L5 12L12 3Z"
                 stroke="currentColor"
-                strokeWidth="1.8"
+                strokeWidth="1.9"
                 fill={triggerHeld ? 'currentColor' : 'none'}
               />
             </svg>
-            <span className="trigger-pad-title">{triggerHeld ? 'Slicing' : 'Hold to Slice'}</span>
-            <span className="trigger-pad-hint">Hold to slice or tap to select</span>
+            <span className="trigger-pad-title">{triggerHeld ? 'Slicing' : 'Hold to slice'}</span>
+            <span className="trigger-pad-hint">
+              {triggerHeld ? 'Release to stop' : 'Tap to select menus'}
+            </span>
           </GlassButton>
         </section>
-      ) : null}
-
-      {uiState.kind === 'turn_ended' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Relay Turn Ended</h1>
-            <p className="card-body">
-              {uiState.reason === 'session_limit'
-                ? 'The maximum relay session duration was reached.'
-                : 'Another session is waiting in the relay queue.'}
-            </p>
-          </div>
-
-          <div className="card-actions">
-            <GlassButton variant="secondary" className="btn" onClick={handleDisconnect}>
-              Disconnect
-            </GlassButton>
-            <GlassButton variant="primary" className="btn" onClick={handleRejoinQueue}>
-              Rejoin Queue
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
-
-      {uiState.kind === 'invite_expired' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Invite Expired</h1>
-            <p className="card-body">Scan a new QR code on your computer.</p>
-          </div>
-
-          <div className="card-actions card-actions-single">
-            <GlassButton variant="primary" className="btn" onClick={handleOpenScanner}>
-              Scan New QR
-            </GlassButton>
-          </div>
-        </GlassCard>
-      ) : null}
-
-      {uiState.kind === 'ended' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <h1 className="card-title">{uiState.title}</h1>
-          <CountdownRing seconds={3} onComplete={handleReturnToStart} />
-          <p className="card-body">Returning to scanner</p>
-        </GlassCard>
-      ) : null}
-
-      {uiState.kind === 'unavailable' ? (
-        <GlassCard className="apple-card apple-card-mobile" aria-live="polite">
-          <div className="card-header">
-            <h1 className="card-title">Could Not Connect</h1>
-            <p className="card-body">Check your connection and scan a fresh QR code.</p>
-          </div>
-
-          <div className="card-actions card-actions-single">
-            <GlassButton variant="primary" className="btn" onClick={handleOpenScanner}>
-              Scan New QR
-            </GlassButton>
-          </div>
-        </GlassCard>
       ) : null}
     </main>
   );

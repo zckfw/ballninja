@@ -16,13 +16,12 @@ export interface SpringConfig {
 export interface FaceMaterialTokens {
   shine: number;
   sheen: number;
-  hairline: number;
 }
 
 export const FACE_TOKENS = {
-  frostedDark: { shine: 0.275, sheen: 0.0825, hairline: 0.46 },
-  hybridDark: { shine: 0.385, sheen: 0.105, hairline: 0.24 },
-  clearDark: { shine: 0.25, sheen: 0.085, hairline: 0.34 },
+  frostedDark: { shine: 0.275, sheen: 0.0825 },
+  hybridDark: { shine: 0.385, sheen: 0.105 },
+  clearDark: { shine: 0.25, sheen: 0.085 },
 } as const satisfies Record<string, FaceMaterialTokens>;
 
 // Mola amortecida em forma fechada: estável em qualquer taxa de quadros, inclusive máquinas antigas.
@@ -114,7 +113,9 @@ export function detectGlassTier(): GlassTier {
     if (debugInfo) {
       const renderer = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? '');
       if (
-        /swiftshader|llvmpipe|softpipe|software|basic render driver|mesa offscreen/i.test(renderer)
+        /swiftshader|llvmpipe|softpipe|lavapipe|subzero|software|basic render driver|mesa offscreen|microsoft.*warp/i.test(
+          renderer,
+        )
       ) {
         isSoftware = true;
       }
@@ -139,8 +140,16 @@ export function detectGlassTier(): GlassTier {
   const navWithMem = navigator as Navigator & { deviceMemory?: number };
   const mem = typeof navWithMem.deviceMemory === 'number' ? navWithMem.deviceMemory : 4;
 
-  cachedTier = cores <= 2 || mem <= 2 ? 'lite' : 'full';
+  cachedTier = cores <= 2 || mem <= 2 || (cores <= 4 && mem <= 4) ? 'lite' : 'full';
   return cachedTier;
+}
+
+// Rebaixa em tempo real para o modo CSS sem blur caso o watchdog detecte FPS muito baixo (ex.: GPU em software mascarada).
+export function demoteGlassTierToCss(): void {
+  cachedTier = 'css';
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.perfTier = 'css';
+  }
 }
 
 export function recommendedDprCap(tier: GlassTier = detectGlassTier()): number {

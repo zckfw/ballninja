@@ -10,7 +10,6 @@ export interface RimRenderParams {
   dpr: number;
   shine: number;
   sheen: number;
-  hairline: number;
   lightX: number;
   lightY: number;
   follow: number;
@@ -46,40 +45,14 @@ uniform vec3  uRimTint;
 in vec2 vUv;
 out vec4 fragColor;
 
-vec2 squircleTurn(float s, float psi) {
-  float from = 1.5707963 - 0.7853982 * s;
-  if (s < 1e-3 || psi <= from) return vec2(1.0, 0.0);
-  float span = 1.5707963 + atan(s) - from;
-  float root = sqrt(1.0 + s * s);
-  float m1 = s * root * span;
-  float k1 = s * s * (-0.76417 + s * (0.00658 + s * (1.63745 - 0.77474 * s)));
-  float k2 = s * s * (0.29963 + s * (-0.15395 + s * (0.60184 + 0.57503 * s)));
-  float u = clamp((psi - from) / span, 0.0, 1.0);
-  float v = 1.0 - u;
-  float bump = u * u * v * v;
-  float bumps = 2.0 * u * v * v - 2.0 * u * u * v;
-  float at = 1.0 + u * u * ((3.0 - 2.0 * u) * (root - 1.0) + (u - 1.0) * m1) + k1 * bump + k2 * bump * u;
-  float slope = u * (6.0 * v * (root - 1.0) + (3.0 * u - 2.0) * m1) + k1 * bumps + k2 * (bumps * u + bump);
-  return vec2(at, slope / span);
-}
-
-float squircleSdf(vec2 p, vec2 b, float r) {
+float roundedBoxSdf(vec2 p, vec2 b, float r) {
   r = min(r, min(b.x, b.y));
   vec2 q = abs(p) - b + r;
-  float edge = max(q.x, q.y) - r;
-  if (r < 1e-3) return edge;
-  vec2 s = clamp(b / r - 1.0, 0.0, 0.8125);
-  float span = length(q);
-  if (span < 1e-4 || q.y < -s.y * q.x || q.x < -s.x * q.y) return edge;
-  float phi = atan(q.y, q.x);
-  bool top = phi > 0.7853982;
-  vec2 turn = squircleTurn(top ? s.x : s.y, top ? phi : 1.5707963 - phi);
-  float slope = turn.y / turn.x;
-  return max((span - r * turn.x) * inversesqrt(1.0 + slope * slope), edge);
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
 float faceCover(float d, float px) {
-  return 1.0 - smoothstep(-0.8 * px, 0.8 * px, d);
+  return 1.0 - smoothstep(-0.95 * px, 0.95 * px, d);
 }
 
 float faceLine(float d, float width, float px) {
@@ -89,10 +62,12 @@ float faceLine(float d, float width, float px) {
 }
 
 void main() {
-  vec2 halfSize = uSize * 0.5;
-  vec2 p = vUv * uSize - halfSize;
+  // Recua 0.5px para dentro do clip CSS border-radius para que overflow:hidden nunca serrilhe o brilho em 45°.
+  vec2 insetHalf = max(uSize * 0.5 - vec2(0.5), vec2(1.0));
+  float insetRadius = max(uRadius - 0.5, 0.0);
+  vec2 p = vUv * uSize - uSize * 0.5;
   float px = 1.0 / max(uDpr, 1.0);
-  float d = squircleSdf(p, halfSize, uRadius);
+  float d = roundedBoxSdf(p, insetHalf, insetRadius);
   float cover = faceCover(d, px);
 
   if (cover <= 0.001) {
@@ -107,8 +82,8 @@ void main() {
   if (depth < 18.0) {
     float e = max(0.5, px);
     vec2 n = normalize(vec2(
-      squircleSdf(p + vec2(e, 0.0), halfSize, uRadius) - squircleSdf(p - vec2(e, 0.0), halfSize, uRadius),
-      squircleSdf(p + vec2(0.0, e), halfSize, uRadius) - squircleSdf(p - vec2(0.0, e), halfSize, uRadius)
+      roundedBoxSdf(p + vec2(e, 0.0), insetHalf, insetRadius) - roundedBoxSdf(p - vec2(e, 0.0), insetHalf, insetRadius),
+      roundedBoxSdf(p + vec2(0.0, e), insetHalf, insetRadius) - roundedBoxSdf(p - vec2(0.0, e), insetHalf, insetRadius)
     ) + 1e-6);
 
     vec2 keyDir = normalize(mix(vec2(-0.52, -0.85), uLightDir, uFollow) + vec2(1e-4, 0.0));

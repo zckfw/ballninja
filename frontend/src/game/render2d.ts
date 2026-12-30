@@ -1,20 +1,55 @@
+import { detectGlassTier } from '../lib/liquid-glass';
 import {
   type BottonEntity,
   type GameSimulation,
+  getStageRect,
   type SlicedHalf,
   STAGE_HEIGHT,
   STAGE_WIDTH,
 } from './simulation';
 
-// Renderizador Canvas 2D com céu desfocado pré-calculado uma única vez (60/120 fps leves).
+const SPRITE_BASE_RADIUS = 56;
+const SPRITE_PAD = 12;
+const SPRITE_SIZE = (SPRITE_BASE_RADIUS + SPRITE_PAD) * 2;
+
+type SpriteKey = 'common' | 'pair' | 'angry';
+
+function bakeBottonSprite(key: SpriteKey): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = SPRITE_SIZE;
+  canvas.height = SPRITE_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.translate(SPRITE_SIZE * 0.5, SPRITE_SIZE * 0.5);
+    paintBottonFace(ctx, SPRITE_BASE_RADIUS, key === 'angry' ? 'angry' : 'common', key === 'pair');
+  }
+  return canvas;
+}
+
+// Renderizador Canvas 2D com céu desfocado e sprites de discos pré-calculados uma única vez.
 export class GameCanvasRenderer {
   private readonly skyCache: HTMLCanvasElement;
   private skyReady = false;
+  private sprites: Record<SpriteKey, HTMLCanvasElement> | null = null;
 
   constructor() {
     this.skyCache = document.createElement('canvas');
     this.skyCache.width = STAGE_WIDTH;
     this.skyCache.height = STAGE_HEIGHT;
+  }
+
+  private getSprite(kind: 'common' | 'angry', pairAccent: boolean): HTMLCanvasElement {
+    if (!this.sprites) {
+      this.sprites = {
+        common: bakeBottonSprite('common'),
+        pair: bakeBottonSprite('pair'),
+        angry: bakeBottonSprite('angry'),
+      };
+    }
+    if (kind === 'angry') {
+      return this.sprites.angry;
+    }
+    return pairAccent ? this.sprites.pair : this.sprites.common;
   }
 
   render(
@@ -30,17 +65,7 @@ export class GameCanvasRenderer {
     }
 
     ctx.save();
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, canvasCssHeight);
-    bgGrad.addColorStop(0, '#3a88e0');
-    bgGrad.addColorStop(0.55, '#6cb7f5');
-    bgGrad.addColorStop(1, '#bfe1fb');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, canvasCssWidth, canvasCssHeight);
-
-    const scale = Math.min(canvasCssWidth / STAGE_WIDTH, canvasCssHeight / STAGE_HEIGHT);
-    const offsetX = (canvasCssWidth - STAGE_WIDTH * scale) * 0.5;
-    const offsetY = (canvasCssHeight - STAGE_HEIGHT * scale) * 0.5;
-
+    const stage = getStageRect(canvasCssWidth, canvasCssHeight);
     const coverScale = Math.max(canvasCssWidth / STAGE_WIDTH, canvasCssHeight / STAGE_HEIGHT);
     const coverW = STAGE_WIDTH * coverScale;
     const coverH = STAGE_HEIGHT * coverScale;
@@ -52,8 +77,8 @@ export class GameCanvasRenderer {
       coverH,
     );
 
-    ctx.translate(offsetX, offsetY);
-    ctx.scale(scale, scale);
+    ctx.translate(stage.left, stage.top);
+    ctx.scale(stage.scale, stage.scale);
 
     this.drawPrecisionPairLinks(ctx, sim);
 
@@ -142,7 +167,9 @@ export class GameCanvasRenderer {
     }
 
     out.save();
-    out.filter = 'blur(12px)';
+    if (detectGlassTier() !== 'css') {
+      out.filter = 'blur(12px)';
+    }
     out.drawImage(raw, -16, -16, STAGE_WIDTH + 32, STAGE_HEIGHT + 32);
     out.restore();
 
@@ -203,10 +230,12 @@ export class GameCanvasRenderer {
   }
 
   private drawBotton(ctx: CanvasRenderingContext2D, b: BottonEntity): void {
+    const sprite = this.getSprite(b.kind, b.pairId !== null);
+    const drawSize = SPRITE_SIZE * (b.radius / SPRITE_BASE_RADIUS);
     ctx.save();
     ctx.translate(b.x, b.y);
     ctx.rotate(b.rotation);
-    paintBottonFace(ctx, b.radius, b.kind, b.pairId !== null);
+    ctx.drawImage(sprite, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
     ctx.restore();
 
     if (b.kind === 'angry' && b.warningAlpha > 0.02 && b.y > STAGE_HEIGHT - 160) {
@@ -246,7 +275,9 @@ export class GameCanvasRenderer {
     }
     ctx.clip();
 
-    paintBottonFace(ctx, h.radius, h.kind, h.pairAccent);
+    const sprite = this.getSprite(h.kind, h.pairAccent);
+    const drawSize = SPRITE_SIZE * (h.radius / SPRITE_BASE_RADIUS);
+    ctx.drawImage(sprite, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
 
     ctx.strokeStyle = '#f2f6fb';
     ctx.lineWidth = 4;

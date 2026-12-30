@@ -69,7 +69,9 @@ export function GlassCard({
     const tokenKey =
       variant === 'clear' ? 'clearDark' : variant === 'frosted' ? 'frostedDark' : 'hybridDark';
     const tokens = FACE_TOKENS[tokenKey];
-    const dpr = Math.min(window.devicePixelRatio || 1, recommendedDprCap(tier));
+    // Em telas 1x (1080p) no tier 'full', usa 2x no rim estático (custo zero em repouso) para curvas suaves.
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(tier === 'full' ? Math.max(2, rawDpr) : rawDpr, recommendedDprCap(tier));
 
     renderGlassRim(
       canvas,
@@ -80,7 +82,6 @@ export function GlassCard({
         dpr,
         shine: tokens.shine,
         sheen: tokens.sheen,
-        hairline: tokens.hairline,
         lightX: s.lx.x,
         lightY: s.ly.x,
         follow: s.follow.x,

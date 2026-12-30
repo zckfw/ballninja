@@ -5,6 +5,17 @@ import type { PointerSample } from './input';
 export const STAGE_WIDTH = 1600;
 export const STAGE_HEIGHT = 900;
 
+export function getStageRect(viewportWidth: number, viewportHeight: number) {
+  const safeWidth = Math.max(1, viewportWidth);
+  const safeHeight = Math.max(1, viewportHeight);
+  const scale = Math.min(safeWidth / STAGE_WIDTH, safeHeight / STAGE_HEIGHT);
+  const width = STAGE_WIDTH * scale;
+  const height = STAGE_HEIGHT * scale;
+  const left = (safeWidth - width) / 2;
+  const top = (safeHeight - height) / 2;
+  return { left, top, rightInset: left, bottomInset: top, width, height, scale };
+}
+
 export type RoundPhase = 'ready' | 'countdown' | 'playing' | 'paused' | 'result';
 
 export type BottonKind = 'common' | 'angry';
@@ -266,6 +277,19 @@ export class GameSimulation {
 
     this.lastPointerPoint = { x, y };
     this.lastPointerMs = nowMs;
+  }
+
+  isPausedVisualsSettled(): boolean {
+    return (
+      (this.phase === 'paused' || this.phase === 'result') &&
+      Math.abs(this.visualPointerPos.x - this.pointerPos.x) < 0.25 &&
+      Math.abs(this.visualPointerPos.y - this.pointerPos.y) < 0.25 &&
+      this.halves.length === 0 &&
+      this.sparks.length === 0 &&
+      this.popups.length === 0 &&
+      this.trail.length === 0 &&
+      this.damageFlashAlpha <= 0.001
+    );
   }
 
   step(dtSec: number, nowMs: number, reducedMotion: boolean): void {

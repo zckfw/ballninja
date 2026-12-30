@@ -4,12 +4,28 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="theme-color" content="#0a0b0e" />
+    <meta name="theme-color" content="#2a75cf" />
+    <link rel="stylesheet" href="/boot.css" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>BallNinja</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root" aria-hidden="true"></div>
+    <main id="boot-screen" class="boot-screen">
+      <div class="lobby-loading" role="status" aria-live="polite">
+        <span class="lobby-loading-mark" aria-hidden="true">
+          <img src="/favicon.svg" width="48" height="48" alt="" />
+        </span>
+        <span class="lobby-loading-title">BallNinja</span>
+        <span class="lobby-loading-caption">Getting everything ready…</span>
+        <span class="lobby-loading-progress" aria-hidden="true"></span>
+        <a class="boot-fallback-action" href="">Try again</a>
+        <noscript>
+          <p class="boot-noscript-msg">JavaScript is required to run BallNinja.</p>
+          <a class="boot-fallback-action boot-fallback-action-immediate" href="">Reload</a>
+        </noscript>
+      </div>
+    </main>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

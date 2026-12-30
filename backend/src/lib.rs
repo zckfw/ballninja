@@ -5,7 +5,24 @@ pub mod infra;
 pub use crate::infra::queue_do::RelayQueueObject;
 pub use crate::infra::room_do::RoomObject;
 
-use worker::{event, Context, Env, Request, Response, Result};
+use worker::{event, Context, Env, Headers, Method, Request, RequestInit, Response, Result};
+
+fn is_spa_html_route(path: &str) -> bool {
+    matches!(path, "/" | "/c" | "/c/" | "/control")
+}
+
+fn is_controller_html_route(path: &str) -> bool {
+    matches!(path, "/c" | "/c/" | "/control")
+}
+
+fn apply_controller_boot_markup(html: &str) -> String {
+    html.replacen("<html lang=\"en\">", "<html lang=\"en\" data-route=\"controller\">", 1)
+        .replacen(
+            "<meta name=\"theme-color\" content=\"#2a75cf\" />",
+            "<meta name=\"theme-color\" content=\"#0a0b0e\" />",
+            1,
+        )
+}
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -16,7 +33,35 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return handlers::handle_api(req, env, &url).await;
     }
 
-    env.assets("ASSETS")?.fetch_request(req).await
+    if is_spa_html_route(path) && matches!(req.method(), Method::Get | Method::Head) {
+        let mut index_url = url.clone();
+        index_url.set_path("/index.html");
+        let mut init = RequestInit::new();
+        init.with_method(req.method());
+        let index_req = Request::new_with_init(index_url.as_str(), &init)?;
+        let mut asset_resp = env.assets("ASSETS")?.fetch_request(index_req).await?;
+
+        // Marca a rota do celular já no HTML inicial para abrir escuro sem flash do céu azul.
+        if is_controller_html_route(path) && req.method() == Method::Get {
+            let headers = asset_resp.headers().clone();
+            let status = asset_resp.status_code();
+            let html = asset_resp.text().await?;
+            let controller_html = apply_controller_boot_markup(&html);
+            let _ = headers.delete("content-length");
+            return Ok(Response::from_html(controller_html)?
+                .with_status(status)
+                .with_headers(headers));
+        }
+
+        return Ok(asset_resp);
+    }
+
+    // Nunca devolve HTML 200 para módulos JS/CSS/Worker ausentes em /assets/*.
+    let headers = Headers::new();
+    let _ = headers.set("content-type", "text/plain; charset=utf-8");
+    let _ = headers.set("cache-control", "no-store");
+    let _ = headers.set("x-content-type-options", "nosniff");
+    Ok(Response::error("Not Found", 404)?.with_headers(headers))
 }
 
 #[cfg(test)]
@@ -24,6 +69,48 @@ mod tests {
     use crate::domain::protocol::{PosePacket, PACKET_TYPE_POSE, PROTOCOL_VERSION};
     use crate::domain::queue::{EnqueueOutcome, QueueConfig, RelayQueueState};
     use crate::domain::room::{PairVerifyResult, PeerRole, RoomError, RoomState};
+
+    #[test]
+    fn spa_fallback_only_allows_known_html_routes() {
+        assert!(super::is_spa_html_route("/"));
+        assert!(super::is_spa_html_route("/c"));
+        assert!(super::is_spa_html_route("/c/"));
+        assert!(super::is_spa_html_route("/control"));
+        assert!(!super::is_spa_html_route("/assets/index-abc123.js"));
+        assert!(!super::is_spa_html_route("/assets/qr.worker-xyz.js"));
+        assert!(!super::is_spa_html_route("/boot.css"));
+        assert!(!super::is_spa_html_route("/unknown/path"));
+
+        let sample = "<html lang=\"en\"><head><meta name=\"theme-color\" content=\"#2a75cf\" /></head></html>";
+        let mobile = super::apply_controller_boot_markup(sample);
+        assert!(mobile.contains("data-route=\"controller\""));
+        assert!(mobile.contains("content=\"#0a0b0e\""));
+    }
+
+    #[test]
+    fn trigger_sequence_round_trips_with_legacy_and_current_clients() {
+        use crate::domain::protocol::{ClientMessage, ServerMessage};
+
+        for seq in [None, Some(1), Some(u32::MAX)] {
+            let mut payload = serde_json::json!({"type": "trigger", "pressed": true});
+            if let Some(value) = seq {
+                payload["seq"] = value.into();
+            }
+            let ClientMessage::Trigger {
+                pressed,
+                seq: received,
+            } = serde_json::from_value(payload.clone()).unwrap()
+            else {
+                panic!("expected trigger");
+            };
+            assert_eq!(received, seq);
+            let forwarded = ServerMessage::Trigger {
+                pressed,
+                seq: received,
+            };
+            assert_eq!(serde_json::to_value(forwarded).unwrap(), payload);
+        }
+    }
 
     #[test]
     fn pairing_single_invite_requires_confirmation_and_blocks_reuse() {

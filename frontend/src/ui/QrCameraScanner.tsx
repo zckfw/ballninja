@@ -4,11 +4,14 @@ import { parseInviteUrl } from '../core/protocol';
 import { GlassButton } from '../lib/liquid-glass';
 
 interface QrCameraScannerProps {
+  active: boolean;
+  onStart: () => void;
   onScan: (invite: ParsedInvite) => void;
   onCancel: () => void;
 }
 
 type ScannerStatus =
+  | { kind: 'idle' }
   | { kind: 'starting' }
   | { kind: 'scanning'; hint: string | null }
   | { kind: 'paused'; message: string }
@@ -30,9 +33,11 @@ function stopStreamTracks(stream: MediaStream | null): void {
   }
 }
 
-// Leitor embutido mascarado (estilo iOS) com janela quadrada central e liberação garantida da câmera.
-export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
-  const [status, setStatus] = useState<ScannerStatus>({ kind: 'starting' });
+// Leitor embutido no mesmo cartão persistente do celular: mantém moldura e tamanho fixos entre espera e câmera.
+export function QrCameraScanner({ active, onStart, onScan, onCancel }: QrCameraScannerProps) {
+  const [status, setStatus] = useState<ScannerStatus>(() =>
+    active ? { kind: 'starting' } : { kind: 'idle' },
+  );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -64,7 +69,7 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       setStatus({
         kind: 'denied',
-        message: 'Camera access is unavailable here. Use the iPhone Camera app.',
+        message: "Camera unavailable here. Use your phone's Camera app.",
       });
       return;
     }
@@ -77,7 +82,7 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
       if (sessionSeqRef.current === seq) {
         setStatus({
           kind: 'denied',
-          message: 'QR decoder could not load. Use the iPhone Camera app.',
+          message: "Reader failed to load. Use your phone's Camera app.",
         });
       }
       return;
@@ -132,7 +137,7 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
         cleanupLocal();
         setStatus({
           kind: 'denied',
-          message: 'Camera preview is unavailable here. Use the iPhone Camera app.',
+          message: "Camera preview unavailable. Use your phone's Camera app.",
         });
         return;
       }
@@ -181,13 +186,13 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
             stopCamera();
             onScanRef.current(parsed);
           } else {
-            setStatus({ kind: 'scanning', hint: 'Point at the BallNinja QR code.' });
+            setStatus({ kind: 'scanning', hint: 'Use the BallNinja code on screen.' });
           }
         } catch {
           stopCamera();
           setStatus({
             kind: 'denied',
-            message: 'Camera frame could not be read. Try again or use the iPhone Camera app.',
+            message: "Couldn't read camera frame. Try again or use your Camera app.",
           });
         }
       }, SCAN_INTERVAL_MS);
@@ -196,19 +201,25 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
       if (sessionSeqRef.current === seq) {
         setStatus({
           kind: 'denied',
-          message: 'Camera permission was denied. Allow access or use the iPhone Camera app.',
+          message: "Camera access denied. Use your phone's Camera app.",
         });
       }
     }
   }, [stopCamera]);
 
   useEffect(() => {
+    if (!active) {
+      stopCamera();
+      setStatus({ kind: 'idle' });
+      return undefined;
+    }
+
     const handleVisibilityChange = (): void => {
       if (document.hidden) {
         stopCamera();
         setStatus({
           kind: 'paused',
-          message: 'Camera paused while tab was hidden.',
+          message: 'Camera paused.',
         });
       }
     };
@@ -222,80 +233,164 @@ export function QrCameraScanner({ onScan, onCancel }: QrCameraScannerProps) {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       stopCamera();
     };
-  }, [startCamera, stopCamera]);
+  }, [active, startCamera, stopCamera]);
 
   const handleCancel = useCallback(() => {
     stopCamera();
     onCancel();
   }, [stopCamera, onCancel]);
 
+  useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        handleCancel();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [active, handleCancel]);
+
   const handleRetry = useCallback(() => {
     void startCamera();
   }, [startCamera]);
 
-  const showFallback = status.kind === 'denied' || status.kind === 'paused';
+  const isLive = active && status.kind === 'scanning';
+  const isStarting = active && status.kind === 'starting';
+  const showFallback = active && (status.kind === 'denied' || status.kind === 'paused');
+  const subtitle = isLive && status.hint ? status.hint : 'Point at your computer.';
 
   return (
-    <div className="scanner-overlay" role="dialog" aria-modal="true" aria-label="Scan QR Code">
-      <div className="scanner-stage">
-        <div className="scanner-aperture">
+    <div className="scanner-card-layout">
+      <div className="card-header scanner-card-header">
+        <h1 className="card-title">Scan QR code</h1>
+        <p className="card-body">{subtitle}</p>
+      </div>
+
+      <div
+        className={`scanner-aperture${active ? ' scanner-aperture-active' : ''}${
+          isLive ? ' scanner-aperture-live' : ''
+        }`}
+      >
+        <div className="scanner-viewport">
           <video
             ref={videoRef}
-            className="scanner-video"
+            className={`scanner-video${isLive ? ' scanner-video-live' : ''}`}
             playsInline
             muted
             autoPlay
             tabIndex={-1}
           />
 
+          <button
+            type="button"
+            className={`scanner-idle-layer${active ? ' scanner-idle-layer-hidden' : ''}`}
+            onClick={onStart}
+            disabled={active}
+            tabIndex={active ? -1 : 0}
+            aria-label="Start camera preview"
+          >
+            <svg
+              width="44"
+              height="44"
+              viewBox="0 0 44 44"
+              fill="none"
+              className="scanner-idle-icon"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <rect
+                x="7"
+                y="7"
+                width="11"
+                height="11"
+                rx="2.5"
+                stroke="currentColor"
+                strokeWidth="2.2"
+              />
+              <rect
+                x="26"
+                y="7"
+                width="11"
+                height="11"
+                rx="2.5"
+                stroke="currentColor"
+                strokeWidth="2.2"
+              />
+              <rect
+                x="7"
+                y="26"
+                width="11"
+                height="11"
+                rx="2.5"
+                stroke="currentColor"
+                strokeWidth="2.2"
+              />
+              <rect x="26" y="26" width="4.5" height="4.5" rx="1.2" fill="currentColor" />
+              <rect x="32.5" y="26" width="4.5" height="4.5" rx="1.2" fill="currentColor" />
+              <rect x="26" y="32.5" width="4.5" height="4.5" rx="1.2" fill="currentColor" />
+              <rect x="32.5" y="32.5" width="4.5" height="4.5" rx="1.2" fill="currentColor" />
+            </svg>
+          </button>
+
+          <div
+            className={`scanner-starting-layer${isStarting ? ' scanner-starting-layer-visible' : ''}`}
+            aria-hidden={!isStarting}
+          >
+            <span className="mobile-spinner" />
+          </div>
+
           {showFallback ? (
-            <div className="scanner-fallback">
+            <div className="scanner-fallback" role="status">
               <p className="scanner-fallback-copy">{status.message}</p>
             </div>
           ) : null}
-
-          <svg
-            className="scanner-brackets"
-            viewBox="0 0 248 248"
-            width="248"
-            height="248"
-            fill="none"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path d="M22 4H14A10 10 0 0 0 4 14v8" />
-            <path d="M226 4h8a10 10 0 0 1 10 10v8" />
-            <path d="M22 244H14a10 10 0 0 1-10-10v-8" />
-            <path d="M226 244h8a10 10 0 0 0 10-10v-8" />
-          </svg>
         </div>
 
-        <div className="scanner-copy">
-          <h1 className="card-title">Scan QR Code</h1>
-          <p className="card-body">
-            {status.kind === 'scanning' && status.hint
-              ? status.hint
-              : 'Align the QR code inside the frame.'}
-          </p>
-        </div>
-
-        {showFallback ? (
-          <div className="scanner-actions">
-            <GlassButton variant="secondary" className="btn" onClick={handleCancel}>
-              Cancel
-            </GlassButton>
-            <GlassButton variant="primary" className="btn" onClick={handleRetry}>
-              {status.kind === 'paused' ? 'Resume' : 'Try Again'}
-            </GlassButton>
-          </div>
-        ) : (
-          <div className="scanner-actions scanner-actions-single">
-            <GlassButton variant="secondary" className="btn" onClick={handleCancel}>
-              Cancel
-            </GlassButton>
-          </div>
-        )}
+        <svg
+          className="scanner-brackets"
+          viewBox="0 0 264 264"
+          width="264"
+          height="264"
+          fill="none"
+          shapeRendering="geometricPrecision"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <path d="M1 30V18A17 17 0 0 1 18 1h12" />
+          <path d="M263 30V18A17 17 0 0 0 246 1h-12" />
+          <path d="M1 234v12a17 17 0 0 0 17 17h12" />
+          <path d="M263 234v12a17 17 0 0 1-17 17h-12" />
+        </svg>
       </div>
+
+      {!active ? (
+        <div className="card-actions card-actions-single scanner-card-actions">
+          <GlassButton variant="primary" className="btn" onClick={onStart}>
+            Open camera
+          </GlassButton>
+        </div>
+      ) : showFallback ? (
+        <div className="card-actions scanner-card-actions">
+          <GlassButton variant="secondary" className="btn" onClick={handleCancel}>
+            Cancel
+          </GlassButton>
+          <GlassButton variant="primary" className="btn" onClick={handleRetry}>
+            {status.kind === 'paused' ? 'Resume' : 'Try again'}
+          </GlassButton>
+        </div>
+      ) : (
+        <div className="card-actions card-actions-single scanner-card-actions">
+          <GlassButton variant="secondary" className="btn" onClick={handleCancel}>
+            Cancel
+          </GlassButton>
+        </div>
+      )}
     </div>
   );
 }

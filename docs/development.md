@@ -23,19 +23,21 @@ ballninja/
 │       ├── domain/           # Regras puras testáveis nativamente (protocol, room, queue)
 │       ├── infra/            # Adaptadores Cloudflare/Wasm (env, http, sockets, DOs)
 │       ├── handlers.rs       # Rotas HTTP/WS /api/*
-│       └── lib.rs            # Entrypoint #[event(fetch)] + 3 testes nativos
+│       └── lib.rs            # Entrypoint #[event(fetch)], SPA fallback estrito e 5 testes nativos
 ├── frontend/                 # React 19 + Vite 8 + TypeScript estrito
-│   ├── index.html
-│   ├── public/               # _headers e favicon.svg
+│   ├── index.html            # Abertura única (#boot-screen) + fallback HTML sem React após 8 s
+│   ├── public/               # _headers (CSP estrita com worker-src 'self'), boot.css e favicon.svg
 │   └── src/
 │       ├── assets/           # motion-emblem.png (512x512 alfa real)
-│       ├── core/             # protocol.ts, quaternion.ts, qr.ts
+│       ├── core/             # protocol.ts, quaternion.ts
 │       ├── game/             # input.ts, hitTest.ts, simulation.ts, render2d.ts, audio.ts
+│       ├── lib/doodle-qr/    # Gerador/validador artístico local + Web Worker dedicado (qr.worker.ts)
 │       ├── lib/liquid-glass/ # Primitivos leves Liquid Glass (drop-in CSP-safe)
-│       ├── services/         # sensors, transport, hostSession, controllerSession
-│       └── ui/               # ComputerView, ControllerView, GameStage, AmbientSkyCanvas e cartões
+│       ├── services/         # sensors, transport, hostRuntime, hostSession, controllerSession
+│       ├── routes.ts         # Split por rota + prewarm paralelo da sessão do computador
+│       └── ui/               # ComputerView, ControllerView, GameStage, AmbientSkyCanvas, PairingCard, CodeInput6, QrCameraScanner
 ├── docs/                     # Documentação técnica formal
-├── scripts/                  # dev-iphone.mjs (Vite HMR + Wrangler /api + Quick Tunnel HTTPS)
+├── scripts/                  # dev-iphone.mjs e preview-iphone.mjs (túnel HTTPS local)
 ├── biome.json                # Lint e formatação estrita do frontend
 ├── package.json              # Scripts de verificação e dependências do frontend
 └── wrangler.jsonc            # Configuração Workers Free, Static Assets, DOs e Rate Limits
@@ -48,10 +50,11 @@ ballninja/
 | Comando | O que executa |
 |---|---|
 | `npm run check` | Pipeline completo: `biome check` → `tsc --noEmit` → `vite build` → `cargo clippy --all-targets -- -D warnings` → `cargo test --locked` → `wrangler deploy --dry-run`. |
-| `npm run dev:iphone` | **Teste em iPhone real sem deploy:** sobe Vite HMR (`127.0.0.1:8787`) com proxy `/api` HTTP+WS para `wrangler dev` (`127.0.0.1:8788`) e expõe um túnel HTTPS temporário (`https://*.trycloudflare.com`, protocolo HTTP/2). |
+| `npm run dev:iphone` | **Edição ao vivo (HMR) no celular sem deploy:** sobe Vite HMR (`127.0.0.1:8787`) com proxy `/api` HTTP+WS para `wrangler dev` (`127.0.0.1:8788`) e expõe túnel HTTPS temporário (`https://*.trycloudflare.com`). |
+| `npm run preview:iphone` | **Preview compilado em HTTPS na mesma origem:** executa `npm run build:web`, sobe `wrangler dev` servindo `frontend/dist` + `/api/*` + `_headers` CSP e abre Quick Tunnel aguardando propagação DNS. |
 | `npm run dev` | Sobe o Worker Rust + Static Assets localmente via `wrangler dev` (`http://127.0.0.1:8787`). |
 | `npm run dev:web` | Servidor de desenvolvimento Vite apenas do frontend. |
-| `npm run test:rust` | Executa os 3 testes nativos do domínio em Rust (`cargo test --locked`). |
+| `npm run test:rust` | Executa os 5 testes nativos do domínio e roteamento em Rust (`cargo test --locked`). |
 | `npm run format:web` | Formata `frontend/src` conforme `biome.json`. |
 
 ---
@@ -63,6 +66,8 @@ Mantidos em `backend/src/lib.rs`, cobrindo as invariantes críticas do domínio 
 1. **`pairing_single_invite_requires_confirmation_and_blocks_reuse`** — garante que um convite autoriza um único par, bloqueia poses antes da confirmação, rejeita código incorreto, permite reenvio, valida código correto e impede reutilização do convite.
 2. **`isolation_room_a_pose_relays_only_to_authorized_room_a_host`** — garante que pacotes binários da sala A só são aceitos e encaminhados ao host autorizado da sala A, sendo rejeitados na sala B.
 3. **`queue_releasing_a_promotes_b_once_and_moves_c_to_first`** — garante que liberar a vaga ocupada por A promove B uma única vez, coloca C em 1º na fila e ignora liberações duplicadas de A.
+4. **`trigger_sequence_round_trips_with_legacy_and_current_clients`** — garante serialização e compatibilidade do campo `seq` em `ClientMessage::Trigger` / `ServerMessage::Trigger` (clientes atuais e legados).
+5. **`spa_fallback_only_allows_known_html_routes`** — garante que o fallback HTML atende apenas `/`, `/c`, `/c/` e `/control`, retornando `404 text/plain` para módulos ausentes em `/assets/*`.
 
 ---
 

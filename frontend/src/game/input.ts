@@ -49,7 +49,7 @@ export interface PointerSample {
   ny: number;
   /** Velocidade escalar em graus/s equivalentes na janela móvel. */
   speedDegPerSec: number;
-  /** Verdadeiro quando o botão de corte no iPhone está pressionado. */
+  /** Verdadeiro quando o botão de corte no celular está pressionado. */
   triggerPressed: boolean;
   /** Verdadeiro quando o gesto está efetivamente cortando (botão segurado + movimento). */
   slashing: boolean;

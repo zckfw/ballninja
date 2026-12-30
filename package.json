@@ -7,6 +7,7 @@
     "dev:web": "vite --config frontend/vite.config.ts",
     "dev": "wrangler dev",
     "dev:iphone": "node scripts/dev-iphone.mjs",
+    "preview:iphone": "node scripts/preview-iphone.mjs",
     "lint:web": "biome check frontend/src",
     "format:web": "biome format --write frontend/src",
     "lint:rust": "cargo clippy --all-targets -- -D warnings",
@@ -19,9 +20,9 @@
   "dependencies": {
     "@fontsource/inter": "^6.0.0",
     "jsqr": "^1.4.0",
+    "motion": "^15.0.3",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "uqr": "^0.1.3"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",

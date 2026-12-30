@@ -8,14 +8,14 @@ import {
   DC_BYE_FRAME,
   DC_KEEPALIVE_FRAME,
   DC_KEEPALIVE_INTERVAL_MS,
-  DC_TRIGGER_DOWN_FRAME,
-  DC_TRIGGER_UP_FRAME,
   DIRECT_FALLBACK_TIMEOUT_MS,
   DISCONNECTED_GRACE_MS,
+  encodeDcTriggerFrame,
   MAX_TRANSIENT_RETRIES,
   PoseTransmitter,
   RTC_CONFIG,
   sendControlJson,
+  TurnWarning,
   WS_CLOSE_FLUSH_DELAY_MS,
   WS_PING_INTERVAL_MS,
 } from './transport';
@@ -75,7 +75,7 @@ export class ControllerTransport {
   private queuedPosition: number | null = null;
   private activeRoute: RouteMode = 'none';
   private activeRouteGen = 0;
-  private turnWarningSec: number | null = null;
+  private readonly turnWarning = new TurnWarning(() => this.syncUiState());
   private relayRequested = false;
   private wantsRelay = false;
   private pendingRelayAfterMotion = false;
@@ -85,6 +85,7 @@ export class ControllerTransport {
   private sensorNotice: string | null = null;
   private latestPose: Quaternion | null = null;
   private triggerPressed = false;
+  private triggerSeq = 0;
 
   private readonly sensor = new OrientationSensor();
   private readonly transmitter = new PoseTransmitter();
@@ -172,8 +173,8 @@ export class ControllerTransport {
       this.sensorReady = false;
       this.sensorNotice =
         perm.reason === 'unsupported'
-          ? 'Orientation sensors are unavailable in this browser.'
-          : 'Motion permission was denied. Allow access and try again.';
+          ? 'Orientation sensors are unavailable here.'
+          : 'Permission denied. Allow access and try again.';
       this.syncUiState();
       return;
     }
@@ -197,14 +198,16 @@ export class ControllerTransport {
       return;
     }
     this.triggerPressed = pressed;
+    this.triggerSeq = (this.triggerSeq + 1) >>> 0 || 1;
+    const seq = this.triggerSeq;
     if (this.activeRoute === 'direct' && this.dc && this.dc.readyState === 'open') {
       try {
-        this.dc.send(pressed ? DC_TRIGGER_DOWN_FRAME : DC_TRIGGER_UP_FRAME);
+        this.dc.send(encodeDcTriggerFrame(pressed, seq));
       } catch {
         // Fallback confiável segue abaixo pelo WSS.
       }
     }
-    sendControlJson(this.ws, { type: 'trigger', pressed });
+    sendControlJson(this.ws, { type: 'trigger', pressed, seq });
   }
 
   leaveQueue(): void {
@@ -441,6 +444,7 @@ export class ControllerTransport {
         this.pairCode = null;
         this.channelReady = false;
         this.queuedPosition = null;
+        if (msg.route !== 'relay') this.turnWarning.clear();
         this.activeRoute = msg.route;
         this.activeRouteGen = msg.route_gen;
         this.relayRequested = false;
@@ -487,9 +491,9 @@ export class ControllerTransport {
         this.wsReconnectAttempt = 0;
         this.queuedPosition = null;
         this.relayRequested = false;
+        if (msg.route !== 'relay') this.turnWarning.clear();
         this.activeRoute = msg.route;
         this.activeRouteGen = msg.route_gen;
-        this.turnWarningSec = null;
         sendControlJson(this.ws, { type: 'route_ack', route_gen: msg.route_gen });
 
         if (msg.route === 'relay') {
@@ -519,6 +523,7 @@ export class ControllerTransport {
       }
 
       case 'relay_queued': {
+        this.turnWarning.clear();
         this.channelReady = false;
         this.queuedPosition = msg.position;
         this.transmitter.configure('none', 0, null, null);
@@ -527,6 +532,7 @@ export class ControllerTransport {
       }
 
       case 'relay_full': {
+        this.turnWarning.clear();
         this.channelReady = false;
         this.relayRequested = false;
         this.wantsRelay = false;
@@ -537,9 +543,7 @@ export class ControllerTransport {
       }
 
       case 'relay_turn_warning': {
-        this.turnWarningSec =
-          msg.remaining_ms === 0 ? null : Math.max(1, Math.ceil(msg.remaining_ms / 1000));
-        this.syncUiState();
+        if (this.activeRoute === 'relay') this.turnWarning.start(msg.remaining_ms);
         break;
       }
 
@@ -548,7 +552,7 @@ export class ControllerTransport {
         this.activeRoute = 'none';
         this.relayRequested = false;
         this.wantsRelay = false;
-        this.turnWarningSec = null;
+        this.turnWarning.clear();
         this.transmitter.configure('none', 0, null, null);
         this.emitState({
           kind: 'turn_ended',
@@ -854,7 +858,7 @@ export class ControllerTransport {
       this.sensorReady = false;
       this.motionEnabled = false;
       this.sensor.stop();
-      this.sensorNotice = 'No orientation data received. Enable motion again over HTTPS.';
+      this.sensorNotice = 'No sensor data received. Try again over HTTPS.';
     }
     this.syncUiState();
   };
@@ -894,7 +898,7 @@ export class ControllerTransport {
 
     this.emitState({
       kind: 'active',
-      turnWarningSec: this.turnWarningSec,
+      turnWarningSec: this.turnWarning.seconds,
       notice: this.sensorNotice,
     });
   }
@@ -908,7 +912,7 @@ export class ControllerTransport {
     this.queuedPosition = null;
     this.activeRoute = 'none';
     this.activeRouteGen = 0;
-    this.turnWarningSec = null;
+    this.turnWarning.clear();
     this.relayRequested = false;
     this.wantsRelay = false;
     this.pendingRelayAfterMotion = false;
@@ -917,6 +921,7 @@ export class ControllerTransport {
     this.sensorNotice = null;
     this.latestPose = null;
     this.triggerPressed = false;
+    this.triggerSeq = 0;
     this.roomId = null;
     this.inviteSecret = null;
     this.controllerSecret = null;

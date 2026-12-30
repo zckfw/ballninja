@@ -2,7 +2,7 @@
 
 ## 1. Visão Geral
 
-O `ballninja` conecta dois navegadores sob a mesma origem HTTPS — uma tela receptora (**host**, computador ou tablet em `/`) e um dispositivo controlador (**controller**, iPhone em `/c`) — utilizando Cloudflare Workers em Rust (`workers-rs` compilado para WebAssembly), Static Assets e dois Durable Objects SQLite compatíveis com o plano Free.
+O `ballninja` conecta dois navegadores sob a mesma origem HTTPS — uma tela receptora (**host**, computador ou tablet em `/`) e um dispositivo controlador (**controller**, celular iOS/Android em `/c`) — utilizando Cloudflare Workers em Rust (`workers-rs` compilado para WebAssembly), Static Assets e dois Durable Objects SQLite compatíveis com o plano Free.
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,7 @@ O backend em Rust segue separação estrita entre regras de domínio puras (test
 | `infra/room_do.rs` | Infra | Durable Object `RoomObject` (`new_sqlite_classes`) com WebSocket Hibernation API, auto-response `ping`/`pong`, encaminhamento de `trigger` autenticado e alarmes de expiração. |
 | `infra/queue_do.rs` | Infra | Durable Object singleton `RelayQueueObject` (`new_sqlite_classes`) acionado apenas quando um par autenticado precisa de fallback WSS. |
 | `handlers.rs` | Entrada | Roteamento estrito de `/api/*`, aplicação de rate limit na borda antes dos Durable Objects e upgrade WebSocket. |
-| `lib.rs` | Entrada | Entrypoint `#[event(fetch)]`, reexportação das classes Durable Object e os 3 testes nativos de backend. |
+| `lib.rs` | Entrada | Entrypoint `#[event(fetch)]`, fallback SPA restrito a `/`, `/c`, `/c/`, `/control` (retornando `404` para `/assets/*` ausentes), reexportação das classes Durable Object e os 5 testes nativos de backend. |
 
 ### 2.2 Frontend (`frontend/src/`)
 
@@ -58,7 +58,8 @@ React controla apenas telas e estados discretos; toda lógica de sensores, matem
 |---|---|---|
 | `core/protocol.ts` | Núcleo | Contratos TypeScript espelhados do Rust, codec binário `DataView` de 24 bytes e validação de URLs/fragmentos de convite. |
 | `core/quaternion.ts` | Núcleo | Conversão intrínseca W3C `Z-X'-Y''` para quaternion unitário físico e operações básicas (`conjugateQuaternion`, `multiplyQuaternions`, `normalizeQuaternion`). |
-| `core/qr.ts` | Núcleo | Geração 100% local do QR Code em path SVG vetorial via `uqr` (sem serviço externo). |
+| `lib/doodle-qr/` | QR artístico | Geração manuscrita local com busca QArt GF(2), deformação Bézier, validação em 5 cenários (`jsQR`, incluindo 180 px), Web Worker externo (`qr.worker.ts`) e estado observável compartilhado (`CompositionCoordinator`). |
+| `routes.ts` / `services/hostRuntime.ts` | Bootstrap | Split por rota (evitando carregar jogo/QR em `/c`), abertura antecipada da sala e aquecimento do Worker em paralelo com `ComputerView`, além de recriação segura em `pageshow.persisted`. |
 | `game/input.ts` | Motor do Jogo | Rastreamento **Player Space** por deltas incrementais no corpo do aparelho (`q_prev^-1 * q_curr`) com projeção pela gravidade, suavização decrescente estilo JoyShockMapper, aceleração para cortes rápidos e travamento de corte pelo gatilho `Hold to Slice`. |
 | `game/hitTest.ts` | Motor do Jogo | Colisão contínua segmento-círculo com margem de lâmina e amostragem de velocidade em janela móvel de 55 ms. |
 | `game/simulation.ts` | Motor do Jogo | Ciclo completo da partida (`ready` -> contagem `3-2-1` -> `playing` 60 s / 3 vidas -> `paused` / `result`), gerador de ondas balanceado com distância de segurança, metades cortadas no ângulo real e partículas. |
@@ -66,10 +67,10 @@ React controla apenas telas e estados discretos; toda lógica de sensores, matem
 | `game/audio.ts` | Motor do Jogo | Síntese procedural Web Audio (desbloqueada no primeiro gesto do PC): corte de katana com filtro Doppler, impacto nítido com shimmer pentatônico de combo, ticks mecânicos `3-2-1`, erro grave e clique tátil de UI. |
 | `lib/liquid-glass/` | UI óptica | Pacote drop-in autônomo (`GlassCard`, `GlassButton`, borda squircle WebGL 2 compartilhada, brilho radial de toque e degradação `full`/`lite`/`css` para máquinas antigas). |
 | `services/sensors.ts` | Serviços | Solicitação de `DeviceOrientationEvent.requestPermission()` no gesto do usuário, leitura de orientação física contínua e watchdog de ausência de eventos. |
-| `services/transport.ts` | Serviços | Configuração STUN, backoff exponencial com jitter, `PoseTransmitter` (60 Hz direto / 20 Hz WSS) com controle de congestionamento (`bufferedAmount`) e quadros curtos do DataChannel (`keepalive`, `BYE`, `trigger`). |
-| `services/hostSession.ts` | Serviços | Máquina de sessão do host: criação/renovação de sala, timer de convite, verificação de 6 dígitos, oferta WebRTC, fallback WSS, entrega de pose/gatilho e watchdog do canal. |
-| `services/controllerSession.ts` | Serviços | Máquina de sessão do controle: consumo de convite único, confirmação de código -> pedido de movimento (`Allow`), resposta WebRTC, envio redundante de gatilho e encerramento imediato (`BYE`). |
-| `ui/*` | Interface | Telas padronizadas (`ComputerView`, `ControllerView`), arena e cursor remoto clicável (`GameStage`), fundo vivo do lobby (`AmbientSkyCanvas`) e componentes discretos (`QrCodeCard`, `CodeInput6`, `QrCameraScanner`, `CountdownRing`). |
+| `services/transport.ts` | Serviços | Configuração STUN, backoff exponencial com jitter, `PoseTransmitter` (60 Hz direto / 20 Hz WSS), `TurnWarning` com contagem local, e quadros curtos do DataChannel (`keepalive`, `BYE`, `trigger` de 6 B com `seq` u32 e compatibilidade com 2 B). |
+| `services/hostSession.ts` | Serviços | Máquina de sessão do host: criação/renovação de sala (com renovação paralela imediata em encerramento definitivo e deduplicação contra eventos repetidos), verificação de 6 dígitos, oferta WebRTC, fallback WSS, entrega de pose/gatilho com deduplicação `trigger_seq` e watchdog do canal. |
+| `services/controllerSession.ts` | Serviços | Máquina de sessão do controle: consumo de convite único, confirmação de código -> pedido de movimento (`Allow`), resposta WebRTC, envio redundante de gatilho com `trigger_seq` e encerramento imediato (`BYE`). |
+| `ui/*` | Interface | Telas padronizadas (`ComputerView`, `ControllerView`), cartão persistente único (`PairingCard`) que conduz QR -> 6 dígitos -> `Paired` -> `Waiting for Movement` -> `Session Ended` -> novo QR sobre o mesmo céu, arena sincronizada pelo primeiro quadro (`GameStage`), fundo vivo pausável (`AmbientSkyCanvas`), `CodeInput6` e `QrCameraScanner`. |
 
 ---
 
@@ -111,7 +112,7 @@ sequenceDiagram
 1. **`AwaitingPair`**: convite ativo por 120 s. Ao expirar, o alarme marca o convite como consumido e envia `invite_expired` ao host, permitindo gerar um novo QR no próprio cartão sem recarregar a página.
 2. **`PendingConfirmation`**: convite consumido; janela de 90 s para verificação do código de 6 dígitos (máx. 5 erros e 3 reenvios). Qualquer recusa, expiração ou excesso de tentativas encerra a tentativa.
 3. **`Paired`**: par autorizado. Inicia WebRTC direto (`route_gen = 1`). Se o canal direto não abrir em 6 s ou falhar após 3 s em `disconnected`, solicita retransmissão WSS ao `RelayQueueObject`.
-4. **`Ended`**: fecha o palco do jogo no host (com retorno automático em 3 s ao novo QR), desliga sensores no iPhone e agenda remoção completa do estado SQLite em 5 minutos (`ENDED_ROOM_TTL_MS`).
+4. **`Ended`**: fecha o palco do jogo no host (com aviso breve de ~800 ms em paralelo à renovação única da sala e geração do novo QR no mesmo cartão, sem voltar ao loading global), desliga sensores no celular e agenda remoção completa do estado SQLite em 5 minutos (`ENDED_ROOM_TTL_MS`).
 
 ### 4.2 Hibernação e saúde da conexão
 

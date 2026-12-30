@@ -1,48 +1,104 @@
 import { useEffect, useRef } from 'react';
 import { GameAudio } from '../game/audio';
 import { GameCanvasRenderer } from '../game/render2d';
-import { GameSimulation, STAGE_HEIGHT, STAGE_WIDTH } from '../game/simulation';
+import { type BottonEntity, GameSimulation, STAGE_HEIGHT, STAGE_WIDTH } from '../game/simulation';
+import { demoteGlassTierToCss, detectGlassTier, prefersReducedMotion } from '../lib/liquid-glass';
 
-// Fundo vivo do jogo (céu azul desfocado e discos em câmera lenta) exibido atrás do pareamento por QR.
-export function AmbientSkyCanvas() {
+const STATIC_AMBIENT_DISCS: readonly Pick<
+  BottonEntity,
+  'kind' | 'x' | 'y' | 'radius' | 'rotation'
+>[] = [
+  { kind: 'common', x: 250, y: 310, radius: 54, rotation: 0.3 },
+  { kind: 'common', x: 1340, y: 280, radius: 54, rotation: -0.4 },
+  { kind: 'angry', x: 1260, y: 610, radius: 46, rotation: 0.1 },
+];
+
+interface AmbientSkyCanvasProps {
+  paused?: boolean;
+  onFirstPaint?: () => void;
+}
+
+// Fundo vivo do jogo (céu azul desfocado e discos em câmera lenta) com adaptação automática
+// para GPUs em software, hardware modesto (30 fps / estático) e pausa quando a aba fica oculta.
+export function AmbientSkyCanvas({ paused = false, onFirstPaint }: AmbientSkyCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pausedRef = useRef<boolean>(paused);
+  const onFirstPaintRef = useRef<(() => void) | undefined>(onFirstPaint);
+  const resumeRef = useRef<(() => void) | null>(null);
+  const stopRef = useRef<(() => void) | null>(null);
+
+  onFirstPaintRef.current = onFirstPaint;
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    if (paused) {
+      stopRef.current?.();
+    } else {
+      resumeRef.current?.();
+    }
+  }, [paused]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) {
       return;
     }
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) {
       return;
     }
 
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const tier = detectGlassTier();
+    const reduced = prefersReducedMotion();
+    let staticMode = reduced || tier === 'css';
+    const dprCap = tier === 'full' ? 1.5 : 1;
+    const minFrameMs = tier === 'lite' ? 33 : 0;
 
-    const silentAudio = new GameAudio();
+    // Evita abrir um segundo AudioContext para o fundo decorativo.
+    const silentAudio = new GameAudio(false);
     silentAudio.setMuted(true);
     const sim = new GameSimulation(silentAudio);
     sim.pointerVisible = false;
+    sim.phase = 'playing';
     sim.bottons = [];
     const renderer = new GameCanvasRenderer();
 
-    // Discos decorativos em arco lento apenas para contextualizar o jogo antes do pareamento.
-    interface AmbientDisc {
-      kind: 'common' | 'angry';
-      x: number;
-      y: number;
-      vx: number;
-      vy: number;
-      radius: number;
-      rotation: number;
-      angularVel: number;
-    }
-
-    const discs: AmbientDisc[] = [];
     let spawnTimer = 0.25;
     let seed = 0;
+    let didNotifyPaint = false;
+
+    const notifyPainted = (): void => {
+      if (didNotifyPaint) return;
+      didNotifyPaint = true;
+      canvas.classList.add('ambient-sky-canvas-ready');
+      onFirstPaintRef.current?.();
+    };
+
+    const setStaticDiscs = (): void => {
+      sim.bottons.length = 0;
+      for (let i = 0; i < STATIC_AMBIENT_DISCS.length; i += 1) {
+        const d = STATIC_AMBIENT_DISCS[i];
+        if (!d) {
+          continue;
+        }
+        sim.bottons.push({
+          id: i + 1,
+          kind: d.kind,
+          pairId: null,
+          x: d.x,
+          y: d.y,
+          vx: 0,
+          vy: 0,
+          radius: d.radius,
+          rotation: d.rotation,
+          angularVel: 0,
+          sliced: false,
+          hitstopMs: 0,
+          warningAlpha: 0,
+          countedDrop: false,
+        });
+      }
+    };
 
     const spawnAmbientDisc = (): void => {
       const idx = seed++;
@@ -53,8 +109,10 @@ export function AmbientSkyCanvas() {
         : STAGE_WIDTH * (0.78 + (idx % 3) * 0.04);
       const vx = leftSide ? 55 + (idx % 3) * 28 : -(55 + (idx % 3) * 28);
       const isAngry = idx % 5 === 3;
-      discs.push({
+      sim.bottons.push({
+        id: idx + 1,
         kind: isAngry ? 'angry' : 'common',
+        pairId: null,
         x: startX,
         y: STAGE_HEIGHT + 72,
         vx,
@@ -62,34 +120,25 @@ export function AmbientSkyCanvas() {
         radius: isAngry ? 48 : 54,
         rotation: idx * 0.8,
         angularVel: (leftSide ? 1 : -1) * (0.7 + (idx % 3) * 0.25),
+        sliced: false,
+        hitstopMs: 0,
+        warningAlpha: 0,
+        countedDrop: false,
       });
     };
-
-    if (reducedMotion) {
-      // Com movimento reduzido, posiciona 3 discos estáticos nas laterais do céu.
-      discs.push(
-        { kind: 'common', x: 250, y: 310, vx: 0, vy: 0, radius: 54, rotation: 0.3, angularVel: 0 },
-        {
-          kind: 'common',
-          x: 1340,
-          y: 280,
-          vx: 0,
-          vy: 0,
-          radius: 54,
-          rotation: -0.4,
-          angularVel: 0,
-        },
-        { kind: 'angry', x: 1260, y: 610, vx: 0, vy: 0, radius: 46, rotation: 0.1, angularVel: 0 },
-      );
-    }
 
     let cssWidth = Math.max(1, window.innerWidth);
     let cssHeight = Math.max(1, window.innerHeight);
 
+    const paintOnce = (nowMs: number): void => {
+      renderer.render(ctx, cssWidth, cssHeight, sim, nowMs);
+      notifyPainted();
+    };
+
     const syncSize = (): void => {
       cssWidth = Math.max(1, canvas.clientWidth || window.innerWidth);
       cssHeight = Math.max(1, canvas.clientHeight || window.innerHeight);
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(dprCap, window.devicePixelRatio || 1);
       const targetW = Math.max(1, Math.round(cssWidth * dpr));
       const targetH = Math.max(1, Math.round(cssHeight * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -97,35 +146,18 @@ export function AmbientSkyCanvas() {
         canvas.height = targetH;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      paintOnce(performance.now());
     };
 
-    const syncSimDiscs = (): void => {
-      sim.bottons = discs.map((d, i) => ({
-        id: i + 1,
-        kind: d.kind,
-        pairId: null,
-        x: d.x,
-        y: d.y,
-        vx: d.vx,
-        vy: d.vy,
-        radius: d.radius,
-        rotation: d.rotation,
-        angularVel: d.angularVel,
-        sliced: false,
-        hitstopMs: 0,
-        warningAlpha: 0,
-        countedDrop: false,
-      }));
-    };
+    if (staticMode) {
+      setStaticDiscs();
+    }
 
     syncSize();
     const ro = new ResizeObserver(syncSize);
     ro.observe(canvas);
 
-    if (reducedMotion) {
-      syncSimDiscs();
-      sim.phase = 'playing';
-      renderer.render(ctx, cssWidth, cssHeight, sim, performance.now());
+    if (staticMode) {
       return () => {
         ro.disconnect();
         silentAudio.dispose();
@@ -134,20 +166,48 @@ export function AmbientSkyCanvas() {
 
     let rafId = 0;
     let lastMs = performance.now();
-    sim.phase = 'playing';
+    let lastPaintMs = lastMs;
+    let slowFrames = 0;
 
     const tick = (nowMs: number): void => {
-      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastMs) / 1000));
+      rafId = 0;
+      if (document.hidden || staticMode || pausedRef.current) {
+        return;
+      }
+
+      const rawDeltaMs = nowMs - lastMs;
+      if (minFrameMs > 0 && nowMs - lastPaintMs < minFrameMs) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      // Watchdog de FPS: se a máquina renderizar abaixo de ~20 fps por 10 quadros seguidos,
+      // rebaixa suavemente para céu estático + superfície sem backdrop-filter pesado.
+      if (rawDeltaMs > 50 && rawDeltaMs < 400) {
+        slowFrames += 1;
+        if (slowFrames >= 10) {
+          staticMode = true;
+          demoteGlassTierToCss();
+          setStaticDiscs();
+          syncSize();
+          return;
+        }
+      } else {
+        slowFrames = 0;
+      }
+
+      const dt = Math.min(0.05, Math.max(0.001, rawDeltaMs / 1000));
       lastMs = nowMs;
+      lastPaintMs = nowMs;
 
       spawnTimer -= dt;
-      if (spawnTimer <= 0 && discs.length < 5) {
+      if (spawnTimer <= 0 && sim.bottons.length < 5) {
         spawnAmbientDisc();
         spawnTimer = 1.35;
       }
 
-      for (let i = discs.length - 1; i >= 0; i -= 1) {
-        const d = discs[i];
+      for (let i = sim.bottons.length - 1; i >= 0; i -= 1) {
+        const d = sim.bottons[i];
         if (!d) {
           continue;
         }
@@ -156,19 +216,53 @@ export function AmbientSkyCanvas() {
         d.vy += 580 * dt;
         d.rotation += d.angularVel * dt;
         if (d.y > STAGE_HEIGHT + 130 && d.vy > 0) {
-          discs.splice(i, 1);
+          sim.bottons.splice(i, 1);
         }
       }
 
-      syncSimDiscs();
-      renderer.render(ctx, cssWidth, cssHeight, sim, nowMs);
+      paintOnce(nowMs);
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const stopLoop = (): void => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const resumeLoop = (): void => {
+      if (document.hidden || staticMode || pausedRef.current || rafId) {
+        return;
+      }
+      lastMs = performance.now();
+      lastPaintMs = lastMs;
+      slowFrames = 0;
+      paintOnce(lastMs);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    stopRef.current = stopLoop;
+    resumeRef.current = resumeLoop;
+
+    const handleVisibility = (): void => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        resumeLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!pausedRef.current) {
+      rafId = window.requestAnimationFrame(tick);
+    }
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      stopRef.current = null;
+      resumeRef.current = null;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      stopLoop();
       ro.disconnect();
       silentAudio.dispose();
     };

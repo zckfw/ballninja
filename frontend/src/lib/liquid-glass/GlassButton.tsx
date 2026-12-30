@@ -86,7 +86,8 @@ export function GlassButton({
     }
     const spec = RIM_SPECS[variant];
     const base = FACE_TOKENS.hybridDark;
-    const dpr = Math.min(window.devicePixelRatio || 1, recommendedDprCap(tier));
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(tier === 'full' ? Math.max(2, rawDpr) : rawDpr, recommendedDprCap(tier));
 
     renderGlassRim(
       canvas,
@@ -97,7 +98,6 @@ export function GlassButton({
         dpr,
         shine: Math.min(0.62, base.shine * spec.shineMul),
         sheen: base.sheen * spec.sheenMul,
-        hairline: base.hairline,
         lightX: a.lx.x,
         lightY: a.ly.x,
         follow: a.follow.x,

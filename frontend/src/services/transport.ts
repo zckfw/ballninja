@@ -21,11 +21,18 @@ export const MAX_TRANSIENT_RETRIES = 3;
 
 const RETRY_BASE_DELAYS_MS = [500, 1_200, 2_400] as const;
 
-// Quadros curtos no DataChannel: 1 B keepalive, 2 B BYE e 2 B gatilho de corte/clique.
+// Quadros curtos no DataChannel: 1 B keepalive, 2 B BYE e 6 B gatilho de corte/clique.
 export const DC_KEEPALIVE_FRAME = new Uint8Array([0x00]);
 export const DC_BYE_FRAME = new Uint8Array([0x01, 0x02]);
-export const DC_TRIGGER_DOWN_FRAME = new Uint8Array([0x03, 0x01]);
-export const DC_TRIGGER_UP_FRAME = new Uint8Array([0x03, 0x00]);
+
+export function encodeDcTriggerFrame(pressed: boolean, seq: number): ArrayBuffer {
+  const buffer = new ArrayBuffer(6);
+  const view = new DataView(buffer);
+  view.setUint8(0, 0x03);
+  view.setUint8(1, Number(pressed));
+  view.setUint32(2, seq, true);
+  return buffer;
+}
 
 export function isDcByeFrame(buffer: ArrayBuffer): boolean {
   if (buffer.byteLength !== 2) {
@@ -35,15 +42,58 @@ export function isDcByeFrame(buffer: ArrayBuffer): boolean {
   return bytes[0] === 0x01 && bytes[1] === 0x02;
 }
 
-export function decodeDcTriggerFrame(buffer: ArrayBuffer): boolean | null {
-  if (buffer.byteLength !== 2) {
-    return null;
+export function decodeDcTriggerFrame(
+  buffer: ArrayBuffer,
+): { pressed: boolean; seq: number | null } | null {
+  if (buffer.byteLength !== 2 && buffer.byteLength !== 6) return null;
+  const view = new DataView(buffer);
+  if (view.getUint8(0) !== 0x03 || view.getUint8(1) > 1) return null;
+  return {
+    pressed: view.getUint8(1) === 1,
+    seq: buffer.byteLength === 6 ? view.getUint32(2, true) : null,
+  };
+}
+
+// One server warning drives both UIs. Recompute from a monotonic deadline after throttling.
+export class TurnWarning {
+  private deadlineMs: number | null = null;
+  private timerId: number | null = null;
+  private currentSeconds: number | null = null;
+
+  get seconds(): number | null {
+    return this.currentSeconds;
   }
-  const bytes = new Uint8Array(buffer);
-  if (bytes[0] !== 0x03) {
-    return null;
+
+  constructor(private readonly onChange: (seconds: number | null) => void) {}
+
+  clear(): void {
+    if (this.timerId !== null) window.clearTimeout(this.timerId);
+    this.timerId = null;
+    this.deadlineMs = null;
+    this.currentSeconds = null;
   }
-  return bytes[1] === 0x01;
+
+  start(remainingMs: number): void {
+    if (this.timerId !== null) window.clearTimeout(this.timerId);
+    this.deadlineMs = performance.now() + Math.max(0, remainingMs);
+    this.tick();
+  }
+
+  private readonly tick = (): void => {
+    if (this.deadlineMs === null) return;
+    const remaining = Math.max(0, this.deadlineMs - performance.now());
+    const previous = this.seconds;
+    const seconds = Math.ceil(remaining / 1000) || null;
+    if (remaining > 0) {
+      this.timerId = window.setTimeout(this.tick, Math.ceil(remaining % 1000 || 1000));
+    } else {
+      this.clear();
+    }
+    if (previous !== seconds) {
+      this.currentSeconds = seconds;
+      this.onChange(seconds);
+    }
+  };
 }
 
 export function buildWsUrl(roomId: string): string {

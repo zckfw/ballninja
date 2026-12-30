@@ -409,8 +409,8 @@ impl RoomObject {
                 self.handle_direct_ready(&mut room, now).await?;
             }
             ClientMessage::RouteAck { .. } => {}
-            ClientMessage::Trigger { pressed } => {
-                self.forward_trigger(ws, att, &room, pressed);
+            ClientMessage::Trigger { pressed, seq } => {
+                self.forward_trigger(ws, att, &room, pressed, seq);
             }
             ClientMessage::Disconnect => {
                 self.handle_disconnect(ws, att, &mut room, now).await?;
@@ -775,6 +775,7 @@ impl RoomObject {
         att: &WsAttachment,
         room: &RoomState,
         pressed: bool,
+        seq: Option<u32>,
     ) {
         if att.role != PeerRole::Controller {
             let _ = ws.close(Some(1008), Some("invalid trigger"));
@@ -784,7 +785,7 @@ impl RoomObject {
             sockets::send_json_to(
                 &self.state,
                 &target_conn,
-                &ServerMessage::Trigger { pressed },
+                &ServerMessage::Trigger { pressed, seq },
             );
         }
     }
